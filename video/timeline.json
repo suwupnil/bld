@@ -1,0 +1,22 @@
+{
+  "fps": 60,
+  "width": 1920,
+  "height": 1080,
+  "duration": 24.0,
+  "bpm": 120,
+  "pocketDrops": [
+    [11.50, 12.00],
+    [19.50, 20.00]
+  ],
+  "scenes": {
+    "b01_hook": { "in": 0.00, "rule": 0.25, "sub": 0.45, "out": 2.00 },
+    "b02_rise": { "in": 2.00, "morph": 2.65, "out": 4.00 },
+    "b03_celebrate": { "in": 4.00, "chips": 4.35, "out": 6.00 },
+    "b04_bench": { "in": 6.00, "raceStart": 6.20, "winner": 7.70, "out": 9.50 },
+    "b05_treemap": { "in": 9.50, "hit": 10.00, "click": 10.90, "pocket": 11.50, "out": 12.00 },
+    "b06_security": { "in": 12.00, "zoom": 12.25, "slipHit": 12.80, "out": 14.50 },
+    "b07_logs": { "in": 14.50, "beats": [14.62, 14.82, 15.02, 15.22], "out": 16.50 },
+    "b08_stack": { "in": 16.50, "unfoldEnd": 17.28, "slam": 18.00, "pocket": 19.50, "out": 20.00 },
+    "b09_cta": { "in": 20.00, "typeStart": 20.30, "typeEnd": 21.10, "urlIn": 21.30, "out": 24.00 }
+  }
+}

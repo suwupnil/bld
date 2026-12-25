@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>bld — Launch Film</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="stage">
+    <canvas id="bg-gl" width="1920" height="1080"></canvas>
+    <canvas id="embers-canvas" width="1920" height="1080"></canvas>
+
+    <div id="debug-badge"></div>
+
+    <div id="top-chrome">
+      <div class="brand">bld<span>.</span></div>
+      <div class="chapter" id="chapter-label">ARCHIVE ENGINE</div>
+    </div>
+
+    <!-- B01: Hero Hook (Non-black Frame 0!) -->
+    <section class="scene" id="b01">
+      <div class="title-mark">bld<span class="dot">.</span></div>
+      <div class="title-rule" id="b01-rule"></div>
+      <div class="title-sub" id="b01-sub">MACOS ARCHIVER · BUILT WITH BLOOD</div>
+      <div class="title-meta" id="b01-meta">317.4 KB CLI &nbsp;·&nbsp; 493.6 KB GUI &nbsp;·&nbsp; 0 HOMEBREW DYLIBS</div>
+    </section>
+
+    <!-- B02: Drop & Liquid Rise -->
+    <section class="scene" id="b02">
+      <div class="glass-frame b02-frame" id="b02-frame">
+        <img src="/shots/w3_compress_empty.png" id="b02-img-empty" alt="Compress empty" />
+        <img src="/shots/w5_fluid_rising.png" id="b02-img-rise" alt="Fluid rising" style="opacity:0;" />
+        <div class="glass-sheen"></div>
+      </div>
+      <div class="b02-copy">
+        <div class="mono-tag">NATIVE METAL · 60 FPS SHADERS</div>
+        <h2>Drop it.<br />Watch the <em>blood</em> rise.</h2>
+        <div class="b02-counter"><span id="b02-mb">0</span><small>MB</small></div>
+        <div class="b02-bar"><div class="b02-bar-fill" id="b02-fill"></div></div>
+        <div class="b02-foot" id="b02-foot">staging folder · deflate -6 · verifying integrity</div>
+      </div>
+    </section>
+
+    <!-- B03: Celebration Smash -->
+    <section class="scene" id="b03">
+      <div class="glass-frame b03-frame" id="b03-frame">
+        <img src="/shots/w5_fluid_celebrate.png" alt="Celebration" />
+        <div class="glass-sheen"></div>
+      </div>
+      <div class="b03-info">
+        <div class="b03-check">
+          <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#f4eae4" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </div>
+        <div class="b03-hero" id="b03-hero">66.2%<span>saved</span></div>
+        <div class="b03-time">Verified in 24.3 s</div>
+        <div class="b03-sub">390 MB mixed folder compressed to <strong>132 MB</strong></div>
+        <div class="b03-chips" id="b03-chips">
+          <div class="chip accent">Native Metal · 60 fps</div>
+          <div class="chip">AE-2 AES-256</div>
+          <div class="chip">Zero-Shell posix_spawn</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- B04: Benchmark Smash Race -->
+    <section class="scene" id="b04">
+      <div class="b04-head">
+        <div>
+          <div class="mono-tag">REAL 390 MB FOLDER · MAX COMPRESSION</div>
+          <h2>Built for throughput.</h2>
+        </div>
+        <div class="b04-stamp" id="b04-stamp">3.3× FASTER</div>
+      </div>
+      <div class="b04-card">
+        <div class="race-row">
+          <div class="race-top">
+            <div class="race-name">Keka <span class="race-pill">128 MB output</span></div>
+            <div class="race-timer" id="keka-timer">00.00 s</div>
+          </div>
+          <div class="race-track"><div class="race-fill keka" id="keka-bar"></div></div>
+        </div>
+        <div class="race-row">
+          <div class="race-top">
+            <div class="race-name">bld <span class="race-pill win">132 MB output · ZIP</span></div>
+            <div class="race-timer" id="bld-timer" style="color:#ff9b8e;">00.00 s</div>
+          </div>
+          <div class="race-track"><div class="race-fill bld" id="bld-bar"></div></div>
+        </div>
+        <div class="b04-caption">
+          <span>Apple Silicon · identical 390 MB mixed corpus</span>
+          <span>Speed-first throughput vs. Keka max-ratio pass</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- B05: Live Leech Blood-Tank Treemap & Cursor Wake -->
+    <section class="scene" id="b05">
+      <div class="tm-win">
+        <div class="tm-head">
+          <div class="tm-top">
+            <div>
+              <div class="tm-title">mixed_browse.zip</div>
+              <div class="tm-sub">6 items · 8.9 KB → 4.6 KB</div>
+            </div>
+            <div class="tm-saved">
+              <strong>48.6%</strong>
+              <span>space saved</span>
+            </div>
+          </div>
+          <div class="tm-warn">▲ &nbsp;2 unsafe path(s) detected (Zip Slip / traversal). Extraction will block them.</div>
+        </div>
+        <div class="tm-body" id="tm-body">
+          <canvas id="treemap-gl" width="1460" height="642"></canvas>
+          <div class="tm-labels">
+            <div class="tm-lbl" style="left:16px; top:16px; width:628px; height:610px;">
+              <div class="nm">data.bin</div>
+              <div class="sz">4.1 KB<small>-0.1% saved</small></div>
+            </div>
+            <div class="tm-lbl" style="left:660px; top:16px; width:452px; height:610px;">
+              <div class="nm">main.blood</div>
+              <div class="sz">2.9 KB<small>98% saved</small></div>
+            </div>
+            <div class="tm-lbl" style="left:1128px; top:16px; width:316px; height:270px;">
+              <div class="nm">README.md</div>
+              <div class="sz">870 B</div>
+            </div>
+            <div class="tm-lbl" style="left:1128px; top:302px; width:316px; height:242px;">
+              <div class="nm">日本語ファイル.txt</div>
+              <div class="sz">840 B</div>
+            </div>
+            <div class="tm-lbl" style="left:1128px; top:560px; width:256px; height:66px; justify-content:center; padding:0 16px;">
+              <div class="nm" style="font-size:17px; color:#ffb59c;">▲ &nbsp;evil_escape.txt</div>
+            </div>
+            <div class="tm-lbl" style="left:1400px; top:560px; width:44px; height:66px; justify-content:center; align-items:center; padding:0;">
+              <div class="nm" style="font-size:16px; color:#ffb59c;">▲</div>
+            </div>
+          </div>
+          <div class="tm-detail" id="tm-detail">
+            <div class="tm-detail-top">
+              <div style="font-size:26px;font-weight:700;">data.bin</div>
+              <div class="tm-badge">BIN</div>
+            </div>
+            <div style="font-family:var(--mono);font-size:17px;color:var(--bone-muted);margin-top:4px;">assets/data.bin</div>
+            <div style="margin-top:16px;font-family:var(--serif);font-size:40px;font-weight:800;white-space:nowrap;">4.1 KB <span style="font-family:var(--mono);font-size:19px;color:#f5a66e;margin-left:10px;">4.1 KB · -0.1%</span></div>
+            <div class="tm-detail-btn">Extract Selected</div>
+          </div>
+          <div id="tm-cursor"></div>
+        </div>
+        <div class="tm-foot">
+          <span id="tm-foot-left"><span style="color:#ff5a52;">●</span>&nbsp; src/main.blood</span>
+          <span id="tm-foot-right">2.9 KB · 64 B · 97.8%</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- B06: Security List & Zip Slip Block -->
+    <section class="scene" id="b06">
+      <div class="glass-frame b06-frame" id="b06-frame">
+        <div class="b06-zoom-wrap" id="b06-zoom-wrap">
+          <img src="/shots/w3_browse_list.png" id="b06-img" alt="Browse list with Zip Slip flags" />
+          <div class="b06-slip-focus" id="b06-slip-focus"></div>
+        </div>
+        <div class="glass-sheen"></div>
+      </div>
+      <div class="b06-copy">
+        <div class="mono-tag">DEFENSE-IN-DEPTH</div>
+        <h2>Zip Slip<br /><em>blocked.</em></h2>
+        <div class="b06-pills">
+          <div class="b06-pill"><span class="dot-r"></span>../evil_escape.txt &nbsp;→ SLIP</div>
+          <div class="b06-pill"><span class="dot-r"></span>/etc/passwd_fake &nbsp;→ SLIP</div>
+          <div class="b06-pill"><span class="dot-g"></span>Zero-shell posix_spawn</div>
+          <div class="b06-pill"><span class="dot-g"></span>Trash only after verify</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- B07: Console Logs & Tiny Footprint -->
+    <section class="scene" id="b07">
+      <div class="glass-frame b07-frame" id="b07-frame">
+        <img src="/shots/w3_logs.png" alt="Console logs drawer" />
+        <div class="glass-sheen"></div>
+      </div>
+      <div class="b07-stats">
+        <div class="mono-tag" style="margin-bottom:4px;">NATIVE ARM64 · BLOOD 0.0.22</div>
+        <div class="stat-row" id="sr-0">
+          <div class="val">317.4<span>KB</span></div>
+          <div class="lbl">CLI BINARY<br /><span style="color:var(--bone-muted);font-size:15px;">325,056 bytes</span></div>
+        </div>
+        <div class="stat-row" id="sr-1">
+          <div class="val">493.6<span>KB</span></div>
+          <div class="lbl">MACOS GUI<br /><span style="color:var(--bone-muted);font-size:15px;">505,424 bytes</span></div>
+        </div>
+        <div class="stat-row" id="sr-2">
+          <div class="val">0</div>
+          <div class="lbl">HOMEBREW DYLIBS<br /><span style="color:var(--bone-muted);font-size:15px;">codesign verified</span></div>
+        </div>
+        <div class="stat-row" id="sr-3">
+          <div class="val" style="color:#34c77b;">50/50</div>
+          <div class="lbl">CORE TESTS<br /><span style="color:var(--bone-muted);font-size:15px;">passing</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- B08: 3D Isometric Glass Stack (Signature Money Shot!) -->
+    <section class="scene" id="b08">
+      <div class="stack-viewport">
+        <div class="stack-world" id="stack-world">
+          <div class="stack-plane" id="sp-bottom" style="width:660px;height:440px;">
+            <img src="/shots/w3_logs.png" alt="Engine logs" />
+          </div>
+          <div class="stack-plane" id="sp-mid" style="width:660px;height:440px;">
+            <img src="/shots/w5_browse_map_leech.png" alt="Blood treemap" />
+          </div>
+          <div class="stack-plane" id="sp-top" style="width:560px;height:400px;">
+            <img src="/shots/w5_fluid_celebrate.png" alt="Celebration result" style="object-position:center 43%;" />
+          </div>
+        </div>
+        <canvas id="conduit-canvas" width="1480" height="860"></canvas>
+      </div>
+      <div class="stack-caption-side">
+        <div class="stack-step">
+          <div class="lvl">LAYER 03</div>
+          <div class="hd">Result Glass</div>
+          <div class="ds">Marbled crimson celebration</div>
+        </div>
+        <div class="stack-step">
+          <div class="lvl">LAYER 02</div>
+          <div class="hd">Blood Treemap</div>
+          <div class="ds">GPU-instanced wake shaders</div>
+        </div>
+        <div class="stack-step">
+          <div class="lvl">LAYER 01</div>
+          <div class="hd">Blood Core</div>
+          <div class="ds">Zero-shell native arm64</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- B09: Closing Bookend CTA -->
+    <section class="scene" id="b09">
+      <div class="cta-icon"><img src="/assets/icon.png" alt="bld icon" /></div>
+      <div class="cta-mark">bld<span class="dot">.</span></div>
+      <div class="cta-term">
+        <span class="prompt">$</span>
+        <span id="cta-cmd"></span><span class="cta-caret" id="cta-caret"></span>
+      </div>
+      <div class="cta-links" id="cta-links">
+        <div class="cta-url">bldzip.web.app</div>
+        <div class="cta-sep">·</div>
+        <div class="cta-gh">github.com/suwupnil/bld</div>
+      </div>
+      <div class="cta-foot">Built with Blood 0.0.22 &nbsp;·&nbsp; macOS arm64 &nbsp;·&nbsp; MIT License</div>
+    </section>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

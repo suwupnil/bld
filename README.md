@@ -6,6 +6,7 @@
 
 <p>
   <a href="https://bldzip.web.app"><strong>Website</strong></a> ·
+  <a href="https://bldzip.web.app/#film"><strong>Launch Film</strong></a> ·
   <a href="#install"><strong>Install</strong></a> ·
   <a href="#benchmarks"><strong>Benchmarks</strong></a> ·
   <a href="#gallery"><strong>Gallery</strong></a> ·
@@ -22,9 +23,11 @@
 
 <br>
 
-<img src="docs/images/browse-map-leech.png" alt="bld Browse drawer with GPU-instanced Leech blood-tank treemap, cursor wake, selected white rim, and detail card" width="880">
+<a href="https://bldzip.web.app/#film">
+  <img src="docs/images/demo-preview.gif" alt="bld 60 fps WebGL2 shader launch film preview — click to watch with audio on bldzip.web.app" width="880">
+</a>
 
-<p><sub>GPU-instanced marbled blood-tank treemap in <code>bld.app</code> — zero bundled third-party codecs, zero Homebrew runtime dependencies, fail-closed security.</sub></p>
+<p><sub>60 fps launch film preview — <a href="https://bldzip.web.app/#film"><strong>watch the full 1080p film with audio on bldzip.web.app</strong></a> · zero bundled codecs, zero Homebrew runtime dependencies, fail-closed security.</sub></p>
 
 </div>
 
