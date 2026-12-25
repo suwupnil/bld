@@ -1,0 +1,35 @@
+// GUI Blood package manifest for `bld.app`.
+// Blood 0.0.22 requires all `src`, `include_dirs`, and `c_sources` paths to stay
+// inside the package directory; `build.sh` stages `src/{core,gui}.blood` and
+// `native/{bld_shim.h,shim_gui.h,shim_archive.c,shim_platform.c,shim_gui.m}`
+// alongside this manifest into `build/gui-pkg/` with zero source duplication.
+Package {
+    name: "bld_gui"
+    entry: "bld.gui.main"
+    src: "src"
+    toolchain: "0.0.22"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "bld_gui_*",
+            "bld_diag_*",
+            "bld_tool_*",
+            "bld_shim_abi_version"
+        ]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: [
+                "native/shim_archive.c",
+                "native/shim_platform.c",
+                "native/shim_gui.m"
+            ]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-O2"]
+            libs: ["archive", "compression"]
+            frameworks: ["AppKit", "Foundation", "Metal", "QuartzCore", "UniformTypeIdentifiers"]
+        }
+    }
+}

@@ -1,0 +1,1710 @@
+/// Command-line interface entrypoint for `bld` (`bld.cli.main`).
+///
+/// Uses `bld.core` for pure validation/formatting/safety state machines and `bld.ffi`
+/// for zero-Homebrew macOS archive/stream/platform operations.
+namespace bld.cli
+
+const BLD_VERSION: str = "0.1.0"
+const BLOOD_TOOLCHAIN_PIN: str = "0.0.22"
+
+// ============================================================================
+// Parsed CLI Options
+// ============================================================================
+
+struct CliOpts {
+    cmd: str
+    positionals: Vec<str>
+    format_arg: str
+    level_arg: str
+    output_path: str
+    dest_dir: str
+    password: str
+    password_from_argv: bool
+    password_stdin: bool
+    password_file: str
+    aes256: bool
+    split_spec: str
+    exclude_mac: bool
+    verify: bool
+    trash: bool
+    separate: bool
+    select_paths: Vec<str>
+    force: bool
+    verbose: bool
+    json: bool
+    no_progress: bool
+    no_color: bool
+}
+
+struct ParseOutcome {
+    opts: CliOpts
+    err_msg: str
+    show_help: bool
+    show_version: bool
+}
+
+// ============================================================================
+// Entrypoint
+// ============================================================================
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { bld.ffi.BldShim } {
+        run_main()
+    }
+}
+
+priv fn run_main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, bld.ffi.BldShim } {
+    let args = read_all_args()
+    let parsed = parse_args(args)
+
+    if parsed.show_help {
+        print_stdout(help_text())
+        exit_with(bld.core.EXIT_OK)
+        return
+    }
+    if parsed.show_version {
+        let la = bld.ffi.libarchive_version()
+        let out = "bld ${BLD_VERSION} (blood ${BLOOD_TOOLCHAIN_PIN}, ${la})\n"
+        print_stdout(out)
+        exit_with(bld.core.EXIT_OK)
+        return
+    }
+    if !parsed.err_msg.is_empty() {
+        let pw_err = parsed.opts.password
+        std.text.zeroize(mut pw_err)
+        emit_error(parsed.opts.json, "USAGE_ERROR", parsed.err_msg, "Run 'bld --help' for usage.", bld.core.EXIT_USAGE_ERROR)
+        exit_with(bld.core.EXIT_USAGE_ERROR)
+        return
+    }
+
+    let opts = parsed.opts
+    if opts.password_from_argv {
+        if !opts.json {
+            stderr_line("warning: passing -p/--password on the command line may expose it to other users via ps; prefer --password-stdin or --password-file.")
+        } else {
+            emit_json_warning("PASSWORD_ON_ARGV", "Password was supplied on argv; prefer --password-stdin or --password-file.")
+        }
+    }
+
+    // Load secret from stdin / file if requested (never logged, always zeroized before exit)
+    let pw_res = resolve_password(opts)
+    let code: i32 = match pw_res {
+        .Err(msg) => {
+            emit_error(opts.json, "PASSWORD_READ_ERROR", msg, "", bld.core.EXIT_CRYPTO_ERROR)
+            bld.core.EXIT_CRYPTO_ERROR
+        }
+        .Ok(pw_val) => {
+            opts.password = pw_val
+            dispatch_command(opts)
+        }
+    }
+
+    // Zeroize password in memory before exiting (runs on ALL paths)
+    let pw_wipe = opts.password
+    std.text.zeroize(mut pw_wipe)
+    opts.password = ""
+
+    exit_with(code)
+}
+
+priv fn dispatch_command(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.cmd == "help" {
+        print_stdout(help_text())
+        bld.core.EXIT_OK
+    } else if opts.cmd == "version" {
+        let la = bld.ffi.libarchive_version()
+        print_stdout("bld ${BLD_VERSION} (blood ${BLOOD_TOOLCHAIN_PIN}, ${la})\n")
+        bld.core.EXIT_OK
+    } else if opts.cmd == "formats" {
+        cmd_formats(opts)
+    } else if opts.cmd == "compress" || opts.cmd == "c" {
+        cmd_compress(opts)
+    } else if opts.cmd == "extract" || opts.cmd == "x" {
+        cmd_extract(opts)
+    } else if opts.cmd == "list" || opts.cmd == "l" || opts.cmd == "ls" {
+        cmd_list(opts)
+    } else if opts.cmd == "test" || opts.cmd == "t" {
+        cmd_test(opts)
+    } else if opts.cmd == "info" {
+        cmd_info(opts)
+    } else if opts.cmd == "split" {
+        cmd_split(opts)
+    } else if opts.cmd == "rejoin" {
+        cmd_rejoin(opts)
+    } else {
+        emit_error(opts.json, "UNKNOWN_COMMAND", "Unknown command '${opts.cmd}'.", "Run 'bld --help' for usage.", bld.core.EXIT_USAGE_ERROR)
+        bld.core.EXIT_USAGE_ERROR
+    }
+}
+
+// ============================================================================
+// Argument Parsing
+// ============================================================================
+
+priv fn read_all_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    loop (i: u64 = 0u64) {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(a)
+                continue(i + 1u64)
+            }
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn default_opts() -> CliOpts {
+    CliOpts {
+        cmd: "",
+        positionals: Vec.new(),
+        format_arg: "",
+        level_arg: "normal",
+        output_path: "",
+        dest_dir: "",
+        password: "",
+        password_from_argv: false,
+        password_stdin: false,
+        password_file: "",
+        aes256: false,
+        split_spec: "",
+        exclude_mac: true,
+        verify: true,
+        trash: false,
+        separate: false,
+        select_paths: Vec.new(),
+        force: false,
+        verbose: false,
+        json: false,
+        no_progress: false,
+        no_color: false
+    }
+}
+
+priv fn parse_args(args: [str]) -> ParseOutcome {
+    let opts = default_opts()
+    if args.len() == 0 {
+        return ParseOutcome { opts: opts, err_msg: "", show_help: true, show_version: false }
+    }
+
+    let i: u64 = 0u64
+    let after_dd = false
+    loop (idx: u64 = 0u64, dd: bool = false) {
+        if idx >= args.len() { break }
+        let a = args[idx]
+        if dd {
+            if opts.cmd.is_empty() {
+                opts.cmd = a.clone()
+            } else {
+                opts.positionals.push(a.clone())
+            }
+            continue(idx + 1u64, true)
+        }
+        if a == "--" {
+            continue(idx + 1u64, true)
+        }
+        if a == "-h" || a == "--help" {
+            return ParseOutcome { opts: opts, err_msg: "", show_help: true, show_version: false }
+        }
+        if a == "--version" || a == "-V" {
+            return ParseOutcome { opts: opts, err_msg: "", show_help: false, show_version: true }
+        }
+        if a == "-f" || a == "--format" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.format_arg = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--format=") {
+            opts.format_arg = slice_after(a, 9u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "-l" || a == "--level" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.level_arg = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--level=") {
+            opts.level_arg = slice_after(a, 8u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "-o" || a == "--output" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.output_path = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--output=") {
+            opts.output_path = slice_after(a, 9u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "-C" || a == "--dir" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.dest_dir = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--dir=") {
+            opts.dest_dir = slice_after(a, 6u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "-p" || a == "--password" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.password = args[idx + 1u64].clone()
+            opts.password_from_argv = true
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--password=") {
+            opts.password = slice_after(a, 11u64)
+            opts.password_from_argv = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--password-stdin" {
+            opts.password_stdin = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--password-file" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for --password-file.", show_help: false, show_version: false }
+            }
+            opts.password_file = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--password-file=") {
+            opts.password_file = slice_after(a, 16u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "--aes256" {
+            opts.aes256 = true
+            continue(idx + 1u64, false)
+        }
+        if a == "-s" || a == "--split" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.split_spec = args[idx + 1u64].clone()
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--split=") {
+            opts.split_spec = slice_after(a, 8u64)
+            continue(idx + 1u64, false)
+        }
+        if a == "--exclude-mac" {
+            opts.exclude_mac = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--keep-mac" || a == "--keep-mac-meta" {
+            opts.exclude_mac = false
+            continue(idx + 1u64, false)
+        }
+        if a == "--verify" {
+            opts.verify = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--no-verify" {
+            opts.verify = false
+            continue(idx + 1u64, false)
+        }
+        if a == "--trash" {
+            opts.trash = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--separate" {
+            opts.separate = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--select" || a == "--only" {
+            if idx + 1u64 >= args.len() {
+                return ParseOutcome { opts: opts, err_msg: "Missing value for ${a}.", show_help: false, show_version: false }
+            }
+            opts.select_paths.push(args[idx + 1u64].clone())
+            continue(idx + 2u64, false)
+        }
+        if a.starts_with("--select=") {
+            opts.select_paths.push(slice_after(a, 9u64))
+            continue(idx + 1u64, false)
+        }
+        if a.starts_with("--only=") {
+            opts.select_paths.push(slice_after(a, 7u64))
+            continue(idx + 1u64, false)
+        }
+        if a == "--force" || a == "--overwrite" {
+            opts.force = true
+            continue(idx + 1u64, false)
+        }
+        if a == "-v" || a == "--verbose" {
+            opts.verbose = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--json" {
+            opts.json = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--no-progress" || a == "-q" || a == "--quiet" {
+            opts.no_progress = true
+            continue(idx + 1u64, false)
+        }
+        if a == "--no-color" {
+            opts.no_color = true
+            continue(idx + 1u64, false)
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            return ParseOutcome { opts: opts, err_msg: "Unknown flag '${a}'.", show_help: false, show_version: false }
+        }
+        if opts.cmd.is_empty() {
+            opts.cmd = a.clone()
+        } else {
+            opts.positionals.push(a.clone())
+        }
+        continue(idx + 1u64, false)
+    }
+
+    let _ = i
+    let _ = after_dd
+
+    if opts.cmd.is_empty() {
+        return ParseOutcome { opts: opts, err_msg: "Missing command.", show_help: false, show_version: false }
+    }
+    ParseOutcome { opts: opts, err_msg: "", show_help: false, show_version: false }
+}
+
+priv fn parse_level_stop(s: str) -> Result<u8, str> {
+    let low = ascii_lower(s.trim())
+    if low == "0" || low == "store" || low == "none" { return .Ok(0u8) }
+    if low == "1" || low == "fastest" { return .Ok(1u8) }
+    if low == "2" || low == "fast" { return .Ok(2u8) }
+    if low == "3" || low == "normal" || low == "default" { return .Ok(3u8) }
+    if low == "4" || low == "better" || low == "max" || low == "maximum" { return .Ok(4u8) }
+    if low == "5" || low == "ultra" { return .Ok(5u8) }
+    .Err("Invalid compression level '${s}'. Use 0..5 or store|fastest|fast|normal|better|ultra.")
+}
+
+priv fn resolve_password(opts: CliOpts) -> Result<str, str> needs { std.sys.Stdio, std.sys.Fs } {
+    let sources: i32 = (if opts.password_from_argv { 1 } else { 0 })
+        + (if opts.password_stdin { 1 } else { 0 })
+        + (if !opts.password_file.is_empty() { 1 } else { 0 })
+    if sources > 1 {
+        return .Err("Specify only one of -p/--password, --password-stdin, or --password-file.")
+    }
+    if opts.password_from_argv {
+        return .Ok(opts.password.clone())
+    }
+    if opts.password_stdin {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = try {
+            loop {
+                let n = std.sys.Stdio.read_in(mut buf)?
+                if n == 0u64 { break }
+                if buf.len() > 4096u64 { break }
+            }
+        } catch {
+            std.sys.IoError { .. } => { return .Err("Failed reading password from stdin.") }
+        }
+        return bytes_first_line_utf8(buf)
+    }
+    if !opts.password_file.is_empty() {
+        let txt = try {
+            std.sys.Fs.read_text(opts.password_file)?
+        } catch {
+            std.sys.IoError { .. } => { return .Err("Failed reading password file '${opts.password_file}'.") }
+            std.Malformed { .. } => { return .Err("Password file '${opts.password_file}' is not valid UTF-8.") }
+        }
+        let out = strip_first_line(txt)
+        std.text.zeroize(mut txt)
+        return .Ok(out)
+    }
+    .Ok("")
+}
+
+// ============================================================================
+// Commands
+// ============================================================================
+
+priv fn cmd_formats(opts: CliOpts) -> i32 needs { std.sys.Stdio, bld.ffi.BldShim } {
+    let tools = bld.ffi.available_tool_names()
+    if opts.json {
+        print_stdout(bld.core.ndjson_formats(tools))
+        print_stdout("\n")
+        return bld.core.EXIT_OK
+    }
+    let specs = bld.core.all_formats()
+    let out: str = "FORMAT     EXT        AVAIL  R/W  ENC         SPLIT       TOOL / HINT\n"
+    for sp in specs {
+        let avail = bld.core.is_tool_available(sp.required_tool, tools)
+        out.push(pad_right(sp.name, 11u64))
+        out.push(pad_right(sp.extension, 11u64))
+        out.push(pad_right(if avail { "yes" } else { "no" }, 7u64))
+        let rw = if sp.can_read && sp.can_write { "r/w" } else if sp.can_read { "r" } else { "w" }
+        out.push(pad_right(rw, 5u64))
+        out.push(pad_right(sp.encryption_mode.as_str(), 12u64))
+        out.push(pad_right(sp.split_mode.as_str(), 12u64))
+        if !avail && !sp.brew_hint.is_empty() {
+            out.push(sp.brew_hint)
+        } else if !sp.required_tool.is_empty() {
+            out.push(sp.required_tool)
+        } else if sp.is_deferred {
+            out.push("core (deferred UI)")
+        } else {
+            out.push("core")
+        }
+        out.push("\n")
+    }
+    print_stdout(out)
+    bld.core.EXIT_OK
+}
+
+priv fn cmd_compress(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No input files or folders were provided.", "Usage: bld compress [options] <inputs...>", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+
+    let lvl_stop: u8 = match parse_level_stop(opts.level_arg) {
+        .Ok(s) => s
+        .Err(m) => {
+            emit_error(opts.json, "INVALID_LEVEL", m, "", bld.core.EXIT_USAGE_ERROR)
+            return bld.core.EXIT_USAGE_ERROR
+        }
+    }
+
+    // Determine target format: explicit -f, else output path extension, else zip
+    let fmt_id: bld.core.FormatId = if !opts.format_arg.is_empty() {
+        match bld.core.format_from_name(opts.format_arg) {
+            .Some(f) => f
+            .None => {
+                emit_error(opts.json, "UNKNOWN_FORMAT", "Unknown archive format '${opts.format_arg}'.", "Run 'bld formats' to list supported formats.", bld.core.EXIT_USAGE_ERROR)
+                return bld.core.EXIT_USAGE_ERROR
+            }
+        }
+    } else if !opts.output_path.is_empty() {
+        match bld.core.detect_format_by_extension(opts.output_path) {
+            .Some(f) => f
+            .None => bld.core.FormatId.Zip
+        }
+    } else {
+        bld.core.FormatId.Zip
+    }
+
+    if opts.aes256 && opts.password.is_empty() {
+        emit_error(opts.json, "MISSING_PASSWORD", "--aes256 requires a password (-p, --password-stdin, or --password-file).", "", bld.core.EXIT_CRYPTO_ERROR)
+        return bld.core.EXIT_CRYPTO_ERROR
+    }
+
+    let avail = bld.ffi.available_tool_names()
+
+    // Separate mode: compress each input independently
+    if opts.separate && opts.positionals.len() > 1 {
+        if !opts.output_path.is_empty() {
+            emit_error(opts.json, "INVALID_OPTION", "--output cannot be combined with --separate on multiple inputs.", "", bld.core.EXIT_USAGE_ERROR)
+            return bld.core.EXIT_USAGE_ERROR
+        }
+        let failures: u64 = 0u64
+        for inp in opts.positionals {
+            let one: Vec<str> = [inp.clone()]
+            let rc = compress_one_batch(one, "", fmt_id, lvl_stop, opts, avail)
+            if rc != bld.core.EXIT_OK {
+                failures = failures + 1u64
+            }
+        }
+        if failures > 0u64 {
+            return bld.core.EXIT_PARTIAL_BATCH
+        }
+        return bld.core.EXIT_OK
+    }
+
+    compress_one_batch(opts.positionals, opts.output_path, fmt_id, lvl_stop, opts, avail)
+}
+
+priv fn compress_one_batch(
+    inputs: [str],
+    explicit_out: str,
+    fmt_id: bld.core.FormatId,
+    lvl_stop: u8,
+    opts: CliOpts,
+    avail: [str]
+) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    let t0 = std.sys.Clock.now()
+
+    // Inspect inputs (existence, dir check, pre-compression lstat identities for safe Trash)
+    let has_dir = false
+    let ids: Vec<bld.ffi.FileIdentity> = Vec.new()
+    for inp in inputs {
+        let st = match stat_opt(inp) {
+            .Some(s) => s
+            .None => {
+                emit_error(opts.json, "INPUT_NOT_FOUND", "Input path not found: '${inp}'.", "", bld.core.EXIT_IO_ERROR)
+                return bld.core.EXIT_IO_ERROR
+            }
+        }
+        if st.kind is std.sys.FileKind.Dir {
+            has_dir = true
+        }
+        match bld.ffi.file_lstat_identity(inp) {
+            .Ok(fid) => ids.push(fid)
+            .Err(e) => {
+                emit_error(opts.json, e.name, "Cannot inspect input '${inp}': ${e.detail}", "", bld.ffi.exit_code_for_err(e.code))
+                return bld.ffi.exit_code_for_err(e.code)
+            }
+        }
+    }
+
+    let req_pw = opts.password.clone()
+    let req_pw_rep = opts.password.clone()
+    let req = bld.core.JobRequest {
+        op: bld.core.JobOp.Compress,
+        format: fmt_id,
+        input_count: inputs.len(),
+        has_directory: has_dir,
+        auto_wrap_tar: true,
+        level_stop: lvl_stop,
+        encrypt: opts.aes256 || !opts.password.is_empty(),
+        password: req_pw,
+        password_repeat: req_pw_rep,
+        split_spec: opts.split_spec.clone(),
+        exclude_mac_meta: opts.exclude_mac,
+        verify: opts.verify,
+        trash_after: opts.trash
+    }
+    let job_res = bld.core.validate_job(req, avail)
+    std.text.zeroize(mut req.password)
+    std.text.zeroize(mut req.password_repeat)
+    let job = match job_res {
+        .Ok(j) => j
+        .Err(ve) => {
+            emit_error(opts.json, ve.code, ve.message, ve.hint, ve.exit_code)
+            return ve.exit_code
+        }
+    }
+
+    let spec = bld.core.format_spec(job.effective_format)
+    let out_path = if !explicit_out.is_empty() {
+        explicit_out.clone()
+    } else {
+        derive_archive_name(inputs[0], spec.extension)
+    }
+
+    if path_exists(out_path) && !opts.force {
+        emit_error(opts.json, "OUTPUT_EXISTS", "Output file already exists: '${out_path}'.", "Use --force to overwrite.", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+
+    let warnings: u64 = 0u64
+    if job.auto_wrapped_tar {
+        warnings = warnings + 1u64
+        warn_msg(opts, "AUTO_WRAP_TAR", "Wrapped multiple/directory inputs as '${spec.name}'.")
+    }
+    if job.split_bytes > 0u64 && job.split_mode is bld.core.SplitMode.ByteSplit {
+        warnings = warnings + 1u64
+        warn_msg(opts, "RAW_BYTE_SPLIT", "Creating raw byte splits (.001, .002); rejoin before extracting in other tools.")
+    }
+    if job.encrypted && job.effective_format is bld.core.FormatId.Zip && opts.verbose && !opts.json {
+        stderr_line("note: WinZip AE-2 AES-256 ZIP created (stock macOS unzip 6.00 cannot decrypt AE-2; use bld, Keka, or 7-Zip).")
+    }
+
+    if opts.verbose && !opts.json {
+        stderr_line("compress: format=${spec.name} level=${job.level.label}(${job.level.backend_level}) enc=${job.encryption_mode.as_str()} out=${out_path}")
+    }
+
+    let show_prog = should_show_progress(opts)
+    if show_prog {
+        stderr_write("\r${basename(out_path)}  working...")
+    }
+
+    let c_fmt = bld.ffi.format_id_to_c(job.effective_format)
+    let c_enc = bld.ffi.enc_mode_to_c(job.encryption_mode)
+
+    bld.ffi.diag_clear()
+    let create_res = bld.ffi.archive_create(
+        out_path,
+        inputs,
+        bld.ffi.CreateOpts {
+            format: c_fmt,
+            level: job.level.backend_level,
+            encrypt_mode: c_enc,
+            strip_mac_metadata: job.exclude_mac_meta,
+            verify_after: false,
+            password: opts.password.clone()
+        }
+    )
+
+    let stats = match create_res {
+        .Ok(st) => st
+        .Err(fe) => {
+            if show_prog { stderr_write("\r\x1b[2K") }
+            let ex = bld.ffi.exit_code_for_err(fe.code)
+            let msg = if fe.detail.is_empty() { "Archive creation failed (${fe.name})." } else { fe.detail }
+            emit_error(opts.json, fe.name, msg, "", ex)
+            return ex
+        }
+    }
+
+    // Verify BEFORE splitting (and BEFORE any Trash move!)
+    let verified = false
+    if job.verify {
+        if show_prog {
+            stderr_write("\r\x1b[2K${basename(out_path)}  verifying...")
+        }
+        let vres = verify_archive_path(out_path, job.effective_format, opts.password)
+        match vres {
+            .Ok(_) => { verified = true }
+            .Err(fe) => {
+                if show_prog { stderr_write("\r\x1b[2K") }
+                let msg = if fe.detail.is_empty() { "Integrity verification failed (${fe.name})." } else { fe.detail }
+                emit_error(opts.json, "VERIFY_FAILED", msg, "Originals were NOT moved to Trash.", bld.core.EXIT_VERIFY_FAILED)
+                return bld.core.EXIT_VERIFY_FAILED
+            }
+        }
+    }
+
+    // Byte split if requested
+    let all_parts_closed = true
+    let final_out = out_path.clone()
+    let split_parts: u32 = 0u32
+    if job.split_bytes > 0u64 {
+        match bld.ffi.split_file(out_path, job.split_bytes, out_path) {
+            .Ok(nparts) => {
+                split_parts = nparts
+                final_out = "${out_path}.001"
+                try { std.sys.Fs.remove(out_path)? } catch { std.sys.IoError { .. } => () }
+            }
+            .Err(fe) => {
+                all_parts_closed = false
+                if show_prog { stderr_write("\r\x1b[2K") }
+                let ex = bld.ffi.exit_code_for_err(fe.code)
+                emit_error(opts.json, fe.name, "Split failed: ${fe.detail}", "Originals were NOT moved to Trash.", ex)
+                return ex
+            }
+        }
+    }
+
+    // Trash safety state machine: ONLY trash after verify + all parts closed + unchanged lstat identity
+    let trashed_all = false
+    let trash_failed = false
+    if job.trash_after {
+        let dec = bld.core.decide_trash(bld.core.TrashInputs {
+            exit_code: bld.core.EXIT_OK,
+            all_parts_closed: all_parts_closed,
+            verify_requested: job.verify,
+            verify_passed: verified,
+            cancelled: false,
+            source_identity_unchanged: true
+        })
+        match dec {
+            .KeepOriginals { reason } => {
+                trash_failed = true
+                warn_msg(opts, "TRASH_SKIPPED", reason.message())
+            }
+            .CanTrash => {
+                let moved: u64 = 0u64
+                for idx in 0..inputs.len() {
+                    match bld.ffi.trash_if_unchanged(inputs[idx], ids[idx]) {
+                        .Ok(_) => { moved = moved + 1u64 }
+                        .Err(fe) => {
+                            trash_failed = true
+                            warn_msg(opts, "TRASH_FAILED", "Could not move '${inputs[idx]}' to Trash: ${fe.detail}")
+                        }
+                    }
+                }
+                trashed_all = moved == inputs.len()
+            }
+        }
+    }
+
+    let elapsed_ms = elapsed_since_ms(t0)
+    let out_bytes: u64 = if split_parts > 0u32 {
+        stats.packed_bytes
+    } else {
+        file_size_or(final_out, stats.packed_bytes)
+    }
+    let in_bytes: u64 = if stats.total_bytes > 0u64 { stats.total_bytes } else { sum_file_sizes(inputs) }
+
+    if show_prog {
+        stderr_write("\r\x1b[2K")
+    }
+
+    let exit_code = if trash_failed { bld.core.EXIT_TRASH_FAILED } else { bld.core.EXIT_OK }
+    if opts.json {
+        print_stdout(bld.core.ndjson_result(
+            exit_code == bld.core.EXIT_OK,
+            exit_code,
+            final_out,
+            in_bytes,
+            out_bytes,
+            verified,
+            trashed_all,
+            elapsed_ms,
+            warnings
+        ))
+        print_stdout("\n")
+    } else {
+        let ratio_str = savings_pct_str(in_bytes, out_bytes)
+        let vtag = if verified { "  verified" } else { "" }
+        let ptag = if split_parts > 0u32 { "  ${split_parts} parts" } else { "" }
+        let ttag = if trashed_all { "  trashed" } else { "" }
+        let line = "ok  ${final_out}  ${bld.core.format_byte_size(in_bytes)} -> ${bld.core.format_byte_size(out_bytes)} (${ratio_str})${vtag}${ptag}${ttag}  ${elapsed_ms}ms\n"
+        print_stdout(line)
+    }
+    exit_code
+}
+
+priv fn cmd_extract(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No archive path provided.", "Usage: bld extract [options] <archive> [dest]", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let archive_path = opts.positionals[0]
+    let dest_dir = if !opts.dest_dir.is_empty() {
+        opts.dest_dir.clone()
+    } else if !opts.output_path.is_empty() {
+        opts.output_path.clone()
+    } else if opts.positionals.len() > 1 {
+        opts.positionals[1].clone()
+    } else {
+        "."
+    }
+
+    if !path_exists(archive_path) {
+        emit_error(opts.json, "INPUT_NOT_FOUND", "Archive not found: '${archive_path}'.", "", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+
+    let fmt_id = resolve_read_format(archive_path, opts.format_arg)
+    let .Some(fid) = fmt_id else {
+        emit_error(opts.json, "UNKNOWN_FORMAT", "Cannot detect archive format for '${archive_path}'.", "Pass -f/--format explicitly.", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+
+    let avail = bld.ffi.available_tool_names()
+    let req = bld.core.JobRequest {
+        op: bld.core.JobOp.Extract,
+        format: fid,
+        input_count: 1u64,
+        exclude_mac_meta: opts.exclude_mac,
+        verify: false
+    }
+    match bld.core.validate_job(req, avail) {
+        .Ok(_) => ()
+        .Err(ve) => {
+            emit_error(opts.json, ve.code, ve.message, ve.hint, ve.exit_code)
+            return ve.exit_code
+        }
+    }
+
+    // Validate all explicit --select paths fail-closed
+    for sp in opts.select_paths {
+        match bld.core.validate_extract_path(sp, "/tmp/bld_check") {
+            .Ok(_) => ()
+            .Err(pe) => {
+                emit_error(opts.json, "UNSAFE_PATH", pe.message(), "", bld.core.EXIT_UNSAFE_PATH)
+                return bld.core.EXIT_UNSAFE_PATH
+            }
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let c_fmt = bld.ffi.format_id_to_c(fid)
+    let show_prog = should_show_progress(opts)
+    if show_prog {
+        stderr_write("\r${basename(archive_path)}  extracting...")
+    }
+
+    let res: Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> = if bld.ffi.is_raw_stream_c_format(c_fmt) {
+        let out_file = derive_decompress_target(archive_path, dest_dir, opts.output_path)
+        if path_exists(out_file) && !opts.force {
+            if show_prog { stderr_write("\r\x1b[2K") }
+            emit_error(opts.json, "OUTPUT_EXISTS", "Destination file already exists: '${out_file}'.", "Use --force to overwrite.", bld.core.EXIT_IO_ERROR)
+            return bld.core.EXIT_IO_ERROR
+        }
+        match bld.ffi.stream_decompress(archive_path, out_file, c_fmt) {
+            .Ok(nb) => .Ok(bld.ffi.ArchiveStats {
+                entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+                encrypted_count: 0u64, total_bytes: nb, packed_bytes: file_size_or(archive_path, 0u64),
+                skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+            })
+            .Err(fe) => .Err(fe)
+        }
+    } else if fid is bld.core.FormatId.TarZst {
+        extract_tar_zst(archive_path, dest_dir, opts)
+    } else if fid is bld.core.FormatId.Aar {
+        extract_aar_cli(archive_path, dest_dir)
+    } else if fid is bld.core.FormatId.Aea {
+        extract_aea_cli(archive_path, dest_dir, opts.output_path, opts.password)
+    } else {
+        bld.ffi.diag_clear()
+        bld.ffi.archive_extract(
+            archive_path,
+            dest_dir,
+            opts.select_paths,
+            bld.ffi.ExtractOpts {
+                format: c_fmt,
+                strip_mac_metadata: opts.exclude_mac,
+                overwrite: opts.force,
+                password: opts.password.clone()
+            }
+        )
+    }
+
+    if show_prog { stderr_write("\r\x1b[2K") }
+    let elapsed_ms = elapsed_since_ms(t0)
+
+    match res {
+        .Ok(st) => {
+            if opts.json {
+                print_stdout(bld.core.ndjson_result(
+                    true, bld.core.EXIT_OK, dest_dir,
+                    file_size_or(archive_path, st.packed_bytes), st.total_bytes,
+                    false, false, elapsed_ms, 0u64
+                ))
+                print_stdout("\n")
+            } else {
+                print_stdout("extracted  ${archive_path} -> ${dest_dir}  (${st.entry_count} entries, ${bld.core.format_byte_size(st.total_bytes)}, ${elapsed_ms}ms)\n")
+            }
+            bld.core.EXIT_OK
+        }
+        .Err(fe) => {
+            let ex = bld.ffi.exit_code_for_err(fe.code)
+            let msg = if fe.detail.is_empty() { "Extraction failed (${fe.name})." } else { fe.detail }
+            emit_error(opts.json, fe.name, msg, "", ex)
+            ex
+        }
+    }
+}
+
+priv fn cmd_list(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No archive path provided.", "Usage: bld list [options] <archive>", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let archive_path = opts.positionals[0]
+    if !path_exists(archive_path) {
+        emit_error(opts.json, "INPUT_NOT_FOUND", "Archive not found: '${archive_path}'.", "", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+    let fmt_id = resolve_read_format(archive_path, opts.format_arg)
+    let .Some(fid) = fmt_id else {
+        emit_error(opts.json, "UNKNOWN_FORMAT", "Cannot detect archive format for '${archive_path}'.", "Pass -f/--format explicitly.", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let c_fmt = bld.ffi.format_id_to_c(fid)
+    let list_res: Result<(Vec<bld.ffi.EntryInfo>, bld.ffi.ArchiveStats), bld.ffi.FfiError> =
+        if bld.ffi.is_raw_stream_c_format(c_fmt) {
+            let single: Vec<bld.ffi.EntryInfo> = [bld.ffi.EntryInfo {
+                path: strip_single_ext(basename(archive_path)),
+                size: 0u64,
+                packed_size: file_size_or(archive_path, 0u64),
+                mtime: 0i64,
+                mode: 420u32,
+                is_dir: false,
+                is_encrypted: false,
+                is_symlink: false,
+                link_target: ""
+            }]
+            .Ok((single, bld.ffi.ArchiveStats {
+                entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+                encrypted_count: 0u64, total_bytes: 0u64, packed_bytes: file_size_or(archive_path, 0u64),
+                skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+            }))
+        } else if fid is bld.core.FormatId.TarZst {
+            list_tar_zst(archive_path, opts.password)
+        } else {
+            bld.ffi.diag_clear()
+            bld.ffi.archive_list(archive_path, c_fmt, opts.password)
+        }
+
+    match list_res {
+        .Ok((entries, st)) => {
+            let sp = bld.core.format_spec(fid)
+            if opts.json {
+                for e in entries {
+                    let is_unsafe = !bld.core.is_safe_extract_path(e.path, "/tmp/bld_root")
+                    let enc_name = if e.is_encrypted { sp.encryption_mode.as_str() } else { "none" }
+                    let mtime_iso = format_unix_iso8601(e.mtime)
+                    print_stdout(bld.core.ndjson_entry(
+                        e.path, e.is_dir, e.size, e.packed_size,
+                        e.is_encrypted, enc_name, mtime_iso, sp.name, is_unsafe
+                    ))
+                    print_stdout("\n")
+                }
+                print_stdout(bld.core.ndjson_result(
+                    true, bld.core.EXIT_OK, archive_path,
+                    st.total_bytes, file_size_or(archive_path, st.packed_bytes),
+                    false, false, 0u64, 0u64
+                ))
+                print_stdout("\n")
+            } else {
+                let out: str = ""
+                for e in entries {
+                    let flag = if e.is_encrypted { "E" } else if e.is_dir { "D" } else if e.is_symlink { "L" } else { "-" }
+                    out.push(flag)
+                    out.push("  ")
+                    out.push(pad_left(bld.core.format_byte_size(e.size), 10u64))
+                    out.push("  ")
+                    out.push(e.path)
+                    if e.is_symlink && !e.link_target.is_empty() {
+                        out.push(" -> ")
+                        out.push(e.link_target)
+                    }
+                    out.push("\n")
+                }
+                print_stdout(out)
+            }
+            bld.core.EXIT_OK
+        }
+        .Err(fe) => {
+            let ex = bld.ffi.exit_code_for_err(fe.code)
+            let msg = if fe.detail.is_empty() { "Listing failed (${fe.name})." } else { fe.detail }
+            emit_error(opts.json, fe.name, msg, "", ex)
+            ex
+        }
+    }
+}
+
+priv fn cmd_test(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No archive path provided.", "Usage: bld test [options] <archive>", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let archive_path = opts.positionals[0]
+    if !path_exists(archive_path) {
+        emit_error(opts.json, "INPUT_NOT_FOUND", "Archive not found: '${archive_path}'.", "", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+    let fmt_id = resolve_read_format(archive_path, opts.format_arg)
+    let .Some(fid) = fmt_id else {
+        emit_error(opts.json, "UNKNOWN_FORMAT", "Cannot detect archive format for '${archive_path}'.", "Pass -f/--format explicitly.", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+
+    let t0 = std.sys.Clock.now()
+    match verify_archive_path(archive_path, fid, opts.password) {
+        .Ok(st) => {
+            let elapsed_ms = elapsed_since_ms(t0)
+            if opts.json {
+                print_stdout(bld.core.ndjson_result(
+                    true, bld.core.EXIT_OK, archive_path,
+                    st.total_bytes, file_size_or(archive_path, st.packed_bytes),
+                    true, false, elapsed_ms, 0u64
+                ))
+                print_stdout("\n")
+            } else {
+                print_stdout("ok  ${archive_path}  (${st.entry_count} entries, ${bld.core.format_byte_size(st.total_bytes)}, ${elapsed_ms}ms)\n")
+            }
+            bld.core.EXIT_OK
+        }
+        .Err(fe) => {
+            let ex = if fe.code == bld.ffi.BLD_ERR_BAD_PASSWORD || fe.code == bld.ffi.BLD_ERR_PASSWORD_SHORT {
+                bld.core.EXIT_CRYPTO_ERROR
+            } else {
+                bld.core.EXIT_VERIFY_FAILED
+            }
+            let msg = if fe.detail.is_empty() { "Archive verification failed (${fe.name})." } else { fe.detail }
+            emit_error(opts.json, fe.name, msg, "", ex)
+            ex
+        }
+    }
+}
+
+priv fn cmd_info(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No archive path provided.", "Usage: bld info <archive>", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let archive_path = opts.positionals[0]
+    if !path_exists(archive_path) {
+        emit_error(opts.json, "INPUT_NOT_FOUND", "Archive not found: '${archive_path}'.", "", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+    let fmt_id = resolve_read_format(archive_path, opts.format_arg)
+    let .Some(fid) = fmt_id else {
+        emit_error(opts.json, "UNKNOWN_FORMAT", "Cannot detect archive format for '${archive_path}'.", "Pass -f/--format explicitly.", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let sp = bld.core.format_spec(fid)
+    let sz = file_size_or(archive_path, 0u64)
+    let c_fmt = bld.ffi.format_id_to_c(fid)
+    let enc_count: u64 = 0u64
+    let entry_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    if !bld.ffi.is_raw_stream_c_format(c_fmt) && !(fid is bld.core.FormatId.Aea) && !(fid is bld.core.FormatId.Dmg) {
+        let lres = if fid is bld.core.FormatId.TarZst {
+            list_tar_zst(archive_path, opts.password)
+        } else {
+            bld.ffi.archive_list(archive_path, c_fmt, opts.password)
+        }
+        match lres {
+            .Ok((_, st)) => {
+                enc_count = st.encrypted_count
+                entry_count = st.entry_count
+                total_bytes = st.total_bytes
+            }
+            .Err(_) => ()
+        }
+    }
+
+    if opts.json {
+        let out: str = "{\"schema\":"
+        std.text.push_u64(mut out, bld.core.NDJSON_SCHEMA)
+        out.push(",\"event\":\"info\",\"path\":")
+        out.push(bld.core.json_quote(archive_path))
+        out.push(",\"format\":")
+        out.push(bld.core.json_quote(sp.name))
+        out.push(",\"mime\":")
+        out.push(bld.core.json_quote(sp.mime))
+        out.push(",\"uti\":")
+        out.push(bld.core.json_quote(sp.uti))
+        out.push(",\"size\":")
+        std.text.push_u64(mut out, sz)
+        out.push(",\"uncompressed\":")
+        std.text.push_u64(mut out, total_bytes)
+        out.push(",\"entries\":")
+        std.text.push_u64(mut out, entry_count)
+        out.push(",\"encrypted_entries\":")
+        std.text.push_u64(mut out, enc_count)
+        out.push(",\"encryption_mode\":")
+        out.push(bld.core.json_quote(sp.encryption_mode.as_str()))
+        out.push("}\n")
+        print_stdout(out)
+    } else {
+        let out = "path:       ${archive_path}\n"
+        out.push("format:     ${sp.name} (${sp.mime})\n")
+        out.push("uti:        ${sp.uti}\n")
+        out.push("file size:  ${bld.core.format_byte_size(sz)} (${sz} bytes)\n")
+        if entry_count > 0u64 {
+            out.push("entries:    ${entry_count}\n")
+            out.push("logical:    ${bld.core.format_byte_size(total_bytes)}\n")
+            out.push("encrypted:  ${enc_count}\n")
+        }
+        print_stdout(out)
+    }
+    bld.core.EXIT_OK
+}
+
+priv fn cmd_split(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No file path provided.", "Usage: bld split -s <size> <file> [-o <prefix>]", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let src = opts.positionals[0]
+    let spec_str = if !opts.split_spec.is_empty() {
+        opts.split_spec.clone()
+    } else if opts.positionals.len() > 1 {
+        opts.positionals[1].clone()
+    } else {
+        ""
+    }
+    if spec_str.is_empty() {
+        emit_error(opts.json, "MISSING_SPLIT_SIZE", "Missing split size (-s/--split <size>).", "Example: bld split -s 64KB file.bin", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let part_size = match bld.core.parse_byte_size(spec_str) {
+        .Ok(b) => b
+        .Err(se) => {
+            emit_error(opts.json, "INVALID_SPLIT_SIZE", se.message(), "", bld.core.EXIT_USAGE_ERROR)
+            return bld.core.EXIT_USAGE_ERROR
+        }
+    }
+    if part_size < bld.core.MIN_SPLIT_BYTES {
+        emit_error(opts.json, "SPLIT_TOO_SMALL", "Split size must be at least 64 KB (65536 bytes).", "", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let prefix = if !opts.output_path.is_empty() { opts.output_path.clone() } else { src.clone() }
+    match bld.ffi.split_file(src, part_size, prefix) {
+        .Ok(nparts) => {
+            if opts.json {
+                print_stdout(bld.core.ndjson_result(true, bld.core.EXIT_OK, "${prefix}.001", file_size_or(src, 0u64), file_size_or(src, 0u64), false, false, 0u64, 0u64))
+                print_stdout("\n")
+            } else {
+                print_stdout("split  ${src} -> ${nparts} parts (${prefix}.001 ..)\n")
+            }
+            bld.core.EXIT_OK
+        }
+        .Err(fe) => {
+            let ex = bld.ffi.exit_code_for_err(fe.code)
+            emit_error(opts.json, fe.name, fe.detail, "", ex)
+            ex
+        }
+    }
+}
+
+priv fn cmd_rejoin(opts: CliOpts) -> i32 needs { std.sys.Stdio, std.sys.Fs, bld.ffi.BldShim } {
+    if opts.positionals.is_empty() {
+        emit_error(opts.json, "NO_INPUTS", "No first-part path provided.", "Usage: bld rejoin <file.001> [-o <output>]", bld.core.EXIT_USAGE_ERROR)
+        return bld.core.EXIT_USAGE_ERROR
+    }
+    let first_part = opts.positionals[0]
+    let dst = if !opts.output_path.is_empty() {
+        opts.output_path.clone()
+    } else if opts.positionals.len() > 1 {
+        opts.positionals[1].clone()
+    } else if first_part.ends_with(".001") {
+        slice_range(first_part, 0u64, first_part.len() - 4u64)
+    } else {
+        "${first_part}.rejoined"
+    }
+    if path_exists(dst) && !opts.force {
+        emit_error(opts.json, "OUTPUT_EXISTS", "Output file already exists: '${dst}'.", "Use --force to overwrite.", bld.core.EXIT_IO_ERROR)
+        return bld.core.EXIT_IO_ERROR
+    }
+    match bld.ffi.rejoin_files(first_part, dst) {
+        .Ok(written) => {
+            if opts.json {
+                print_stdout(bld.core.ndjson_result(true, bld.core.EXIT_OK, dst, written, written, false, false, 0u64, 0u64))
+                print_stdout("\n")
+            } else {
+                print_stdout("rejoined  ${first_part} -> ${dst}  (${bld.core.format_byte_size(written)})\n")
+            }
+            bld.core.EXIT_OK
+        }
+        .Err(fe) => {
+            let ex = bld.ffi.exit_code_for_err(fe.code)
+            emit_error(opts.json, fe.name, fe.detail, "", ex)
+            ex
+        }
+    }
+}
+
+// ============================================================================
+// Specialized Format Helpers (raw streams, tar.zst, aar, aea)
+// ============================================================================
+
+priv fn make_private_tmp_tar() -> Result<(str, str), bld.ffi.FfiError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 32u64 {
+            return .Err(bld.ffi.FfiError {
+                code: bld.ffi.BLD_ERR_IO,
+                name: "BLD_ERR_IO",
+                detail: "Failed to allocate a unique private temporary directory."
+            })
+        }
+        let dir = "/tmp/bld-tmp-${pid}-${now}-${attempt}"
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if created {
+            return .Ok((dir.clone(), "${dir}/payload.tar"))
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn cleanup_private_tmp_tar(dir_path: str, tar_path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(tar_path)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Fs.remove(dir_path)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn verify_archive_path(
+    archive_path: str,
+    fid: bld.core.FormatId,
+    password: str
+) -> Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    let c_fmt = bld.ffi.format_id_to_c(fid)
+    if bld.ffi.is_raw_stream_c_format(c_fmt) {
+        return match bld.ffi.stream_decompress(archive_path, "/dev/null", c_fmt) {
+            .Ok(nb) => .Ok(bld.ffi.ArchiveStats {
+                entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+                encrypted_count: 0u64, total_bytes: nb, packed_bytes: file_size_or(archive_path, 0u64),
+                skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+            })
+            .Err(fe) => .Err(fe)
+        }
+    }
+    if fid is bld.core.FormatId.TarZst {
+        let (tmp_dir, tmp_tar) = match make_private_tmp_tar() {
+            .Ok(pair) => pair
+            .Err(fe) => { return .Err(fe) }
+        }
+        let drc = bld.ffi.stream_decompress(archive_path, tmp_tar, bld.ffi.BLD_FMT_ZST)
+        match drc {
+            .Err(fe) => {
+                cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+                return .Err(fe)
+            }
+            .Ok(_) => ()
+        }
+        let vres = bld.ffi.archive_verify(tmp_tar, bld.ffi.BLD_FMT_TAR, password)
+        cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+        return vres
+    }
+    if fid is bld.core.FormatId.Aea {
+        return verify_aea_cli(archive_path, password)
+    }
+    bld.ffi.diag_clear()
+    bld.ffi.archive_verify(archive_path, c_fmt, password)
+}
+
+priv fn list_tar_zst(archive_path: str, password: str) -> Result<(Vec<bld.ffi.EntryInfo>, bld.ffi.ArchiveStats), bld.ffi.FfiError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    let (tmp_dir, tmp_tar) = match make_private_tmp_tar() {
+        .Ok(pair) => pair
+        .Err(fe) => { return .Err(fe) }
+    }
+    match bld.ffi.stream_decompress(archive_path, tmp_tar, bld.ffi.BLD_FMT_ZST) {
+        .Err(fe) => {
+            cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+            return .Err(fe)
+        }
+        .Ok(_) => ()
+    }
+    let res = bld.ffi.archive_list(tmp_tar, bld.ffi.BLD_FMT_TAR, password)
+    cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+    res
+}
+
+priv fn extract_tar_zst(archive_path: str, dest_dir: str, opts: CliOpts) -> Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, bld.ffi.BldShim } {
+    let (tmp_dir, tmp_tar) = match make_private_tmp_tar() {
+        .Ok(pair) => pair
+        .Err(fe) => { return .Err(fe) }
+    }
+    match bld.ffi.stream_decompress(archive_path, tmp_tar, bld.ffi.BLD_FMT_ZST) {
+        .Err(fe) => {
+            cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+            return .Err(fe)
+        }
+        .Ok(_) => ()
+    }
+    let res = bld.ffi.archive_extract(
+        tmp_tar,
+        dest_dir,
+        opts.select_paths,
+        bld.ffi.ExtractOpts {
+            format: bld.ffi.BLD_FMT_TAR,
+            strip_mac_metadata: opts.exclude_mac,
+            overwrite: opts.force,
+            password: opts.password.clone()
+        }
+    )
+    cleanup_private_tmp_tar(tmp_dir, tmp_tar)
+    res
+}
+
+priv fn extract_aar_cli(archive_path: str, dest_dir: str) -> Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> needs { std.sys.Fs, bld.ffi.BldShim } {
+    try { std.sys.Fs.make_dir_all(dest_dir)? } catch {
+        std.sys.IoError { .. } => {
+            return .Err(bld.ffi.FfiError { code: bld.ffi.BLD_ERR_IO, name: "BLD_ERR_IO", detail: "Cannot create destination directory '${dest_dir}'." })
+        }
+    }
+    let argv: Vec<str> = ["/usr/bin/aa", "extract", "-i", archive_path.clone(), "-d", dest_dir.clone()]
+    let eres = bld.ffi.exec_argv(argv, "", 0u32)
+    if eres.rc != bld.ffi.BLD_OK {
+        return .Err(bld.ffi.FfiError { code: eres.rc, name: bld.ffi.err_name(eres.rc), detail: eres.stderr })
+    }
+    .Ok(bld.ffi.ArchiveStats {
+        entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+        encrypted_count: 0u64, total_bytes: 0u64, packed_bytes: file_size_or(archive_path, 0u64),
+        skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+    })
+}
+
+priv fn verify_aea_cli(archive_path: str, password: str) -> Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> needs { std.sys.Fs, bld.ffi.BldShim } {
+    if password.len() < bld.core.AEA_MIN_PASSWORD_LEN {
+        return .Err(bld.ffi.FfiError {
+            code: bld.ffi.BLD_ERR_PASSWORD_SHORT,
+            name: "BLD_ERR_PASSWORD_SHORT",
+            detail: "AEA profile 5 (scrypt) requires a password of at least 17 characters."
+        })
+    }
+    let pw_file = match bld.ffi.secret_tmpfile_create(password) {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e) }
+    }
+    let argv: Vec<str> = ["/usr/bin/aea", "decrypt", "-i", archive_path.clone(), "-o", "/dev/null", "-password", pw_file.clone()]
+    let eres = bld.ffi.exec_argv(argv, "", 0u32)
+    bld.ffi.secret_tmpfile_destroy(pw_file)
+    if eres.rc != bld.ffi.BLD_OK {
+        return .Err(bld.ffi.FfiError { code: bld.ffi.BLD_ERR_BAD_PASSWORD, name: "BLD_ERR_BAD_PASSWORD", detail: "AEA decrypt/verify failed." })
+    }
+    .Ok(bld.ffi.ArchiveStats {
+        entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+        encrypted_count: 1u64, total_bytes: 0u64, packed_bytes: file_size_or(archive_path, 0u64),
+        skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+    })
+}
+
+priv fn extract_aea_cli(archive_path: str, dest_dir: str, explicit_out: str, password: str) -> Result<bld.ffi.ArchiveStats, bld.ffi.FfiError> needs { std.sys.Fs, bld.ffi.BldShim } {
+    if password.len() < bld.core.AEA_MIN_PASSWORD_LEN {
+        return .Err(bld.ffi.FfiError {
+            code: bld.ffi.BLD_ERR_PASSWORD_SHORT,
+            name: "BLD_ERR_PASSWORD_SHORT",
+            detail: "AEA profile 5 (scrypt) requires a password of at least 17 characters."
+        })
+    }
+    let out_file = derive_decompress_target(archive_path, dest_dir, explicit_out)
+    let pw_file = match bld.ffi.secret_tmpfile_create(password) {
+        .Ok(p) => p
+        .Err(e) => { return .Err(e) }
+    }
+    let argv: Vec<str> = ["/usr/bin/aea", "decrypt", "-i", archive_path.clone(), "-o", out_file.clone(), "-password", pw_file.clone()]
+    let eres = bld.ffi.exec_argv(argv, "", 0u32)
+    bld.ffi.secret_tmpfile_destroy(pw_file)
+    if eres.rc != bld.ffi.BLD_OK {
+        return .Err(bld.ffi.FfiError { code: bld.ffi.BLD_ERR_BAD_PASSWORD, name: "BLD_ERR_BAD_PASSWORD", detail: "AEA decrypt failed." })
+    }
+    let sz = file_size_or(out_file, 0u64)
+    .Ok(bld.ffi.ArchiveStats {
+        entry_count: 1u64, dir_count: 0u64, file_count: 1u64, symlink_count: 0u64,
+        encrypted_count: 1u64, total_bytes: sz, packed_bytes: file_size_or(archive_path, 0u64),
+        skipped_mac_meta: 0u64, rejected_paths: 0u64, checksum_fnv32: 0u32
+    })
+}
+
+// ============================================================================
+// Output, FS & Utility Helpers
+// ============================================================================
+
+priv fn print_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn stderr_write(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn should_show_progress(opts: CliOpts) -> bool needs { std.sys.Stdio } {
+    !opts.json && !opts.no_progress && std.sys.Stdio.is_tty(2)
+}
+
+priv fn emit_error(json: bool, code: str, message: str, hint: str, exit_code: i32) needs { std.sys.Stdio } {
+    if json {
+        print_stdout(bld.core.ndjson_error(code, message, hint, exit_code))
+        print_stdout("\n")
+    } else {
+        stderr_line("error: ${message}")
+        if !hint.is_empty() {
+            stderr_line("hint:  ${hint}")
+        }
+    }
+}
+
+priv fn emit_json_warning(code: str, message: str) needs { std.sys.Stdio } {
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, bld.core.NDJSON_SCHEMA)
+    out.push(",\"event\":\"warning\",\"code\":")
+    out.push(bld.core.json_quote(code))
+    out.push(",\"message\":")
+    out.push(bld.core.json_quote(message))
+    out.push("}\n")
+    print_stdout(out)
+}
+
+priv fn warn_msg(opts: CliOpts, code: str, message: str) needs { std.sys.Stdio } {
+    if opts.json {
+        emit_json_warning(code, message)
+    } else {
+        stderr_line("warning: ${message}")
+    }
+}
+
+priv fn exit_with(code: i32) needs { std.sys.Process } {
+    let clamped: i32 = if code < 0 { 1 } else if code > 255 { 1 } else { code }
+    std.sys.Process.exit(clamped.to_u8())
+}
+
+priv fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn file_size_or(path: str, fallback: u64) -> u64 needs { std.sys.Fs } {
+    match stat_opt(path) {
+        .Some(st) => st.len
+        .None => fallback
+    }
+}
+
+priv fn sum_file_sizes(paths: [str]) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0u64
+    for p in paths {
+        sum = sum + file_size_or(p, 0u64)
+    }
+    sum
+}
+
+priv fn elapsed_since_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= start_ns { 0u64 } else { (now - start_ns) / 1_000_000u64 }
+}
+
+priv fn resolve_read_format(path: str, format_arg: str) -> Option<bld.core.FormatId> {
+    if !format_arg.is_empty() {
+        bld.core.format_from_name(format_arg)
+    } else {
+        bld.core.detect_format_by_extension(path)
+    }
+}
+
+priv fn derive_archive_name(first_input: str, ext: str) -> str {
+    let trimmed = strip_trailing_slash(first_input)
+    if trimmed.is_empty() || trimmed == "." {
+        return "archive${ext}"
+    }
+    "${trimmed}${ext}"
+}
+
+priv fn derive_decompress_target(archive_path: str, dest_dir: str, explicit_out: str) -> str needs { std.sys.Fs } {
+    if !explicit_out.is_empty() {
+        let is_dir = match stat_opt(explicit_out) {
+            .Some(st) => st.kind is std.sys.FileKind.Dir
+            .None => false
+        }
+        if !is_dir { return explicit_out.clone() }
+    }
+    try { std.sys.Fs.make_dir_all(dest_dir)? } catch { std.sys.IoError { .. } => () }
+    let base = strip_single_ext(basename(archive_path))
+    let d = strip_trailing_slash(dest_dir)
+    if d.is_empty() || d == "." { base } else { "${d}/${base}" }
+}
+
+priv fn basename(path: str) -> str {
+    let t = strip_trailing_slash(path)
+    let n = t.len()
+    let start: u64 = loop (i: u64 = n) {
+        if i == 0u64 { break 0u64 }
+        if t.byte(i - 1u64) == '/' { break i }
+        continue(i - 1u64)
+    }
+    slice_range(t, start, n)
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let end: u64 = loop (e: u64 = s.len()) {
+        if e <= 1u64 { break e }
+        if s.byte(e - 1u64) == '/' { continue(e - 1u64) }
+        break e
+    }
+    slice_range(s, 0u64, end)
+}
+
+priv fn strip_single_ext(name: str) -> str {
+    let n = name.len()
+    let dot: u64 = loop (i: u64 = n) {
+        if i == 0u64 { break n }
+        if name.byte(i - 1u64) == '.' { break i - 1u64 }
+        continue(i - 1u64)
+    }
+    if dot == 0u64 || dot >= n { "${name}.out" } else { slice_range(name, 0u64, dot) }
+}
+
+priv fn slice_after(s: str, start: u64) -> str {
+    slice_range(s, start, s.len())
+}
+
+priv fn slice_range(s: str, start: u64, end: u64) -> str {
+    let a = if start > s.len() { s.len() } else { start }
+    let b = if end > s.len() { s.len() } else { end }
+    if b <= a { return "" }
+    let out: str = ""
+    let v: view str = s[a..b]
+    out.push(v)
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out: str = std.text.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            continue(i + 1u64)
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+            continue(i + 1u64)
+        }
+        let dec = std.text.decode_char(s, i)
+        let step = if dec.len > 0u64 && i + dec.len <= n { dec.len } else { 1u64 }
+        let v: view str = s[i..(i + step)]
+        out.push(v)
+        continue(i + step)
+    }
+    out
+}
+
+priv fn strip_first_line(s: str) -> str {
+    let n = s.len()
+    let end: u64 = loop (i: u64 = 0u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { break i }
+        continue(i + 1u64)
+    }
+    slice_range(s, 0u64, end)
+}
+
+priv fn bytes_first_line_utf8(buf: std.bytes.Bytes) -> Result<str, str> {
+    let raw: [u8] = buf.view_of()
+    let n = raw.len()
+    let end: u64 = loop (i: u64 = 0u64) {
+        if i >= n { break n }
+        let b = raw[i]
+        if b == 10u8 || b == 13u8 { break i }
+        continue(i + 1u64)
+    }
+    if end == 0u64 { return .Ok("") }
+    let line_bytes: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end {
+        line_bytes.push(raw[i])
+    }
+    let decoded = try {
+        .Ok(std.text.from_utf8_slice(line_bytes)?)
+    } catch {
+        std.Malformed { .. } => .Err("Password from stdin is not valid UTF-8.")
+    }
+    decoded
+}
+
+priv fn push_2d(mut out: str, v: u64) {
+    if v < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+priv fn push_4d(mut out: str, v: u64) {
+    if v < 1000u64 { out.push("0") }
+    if v < 100u64 { out.push("0") }
+    if v < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+/// Formats positive Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+priv fn format_unix_iso8601(ts: i64) -> str {
+    if ts <= 0i64 { return "" }
+    let secs: u64 = ts.to_u64()
+    let z: u64 = secs / 86400u64 + 719468u64
+    let sod: u64 = secs % 86400u64
+    let era: u64 = z / 146097u64
+    let doe: u64 = z - era * 146097u64
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y: u64 = yoe + era * 400u64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: u64 = if month <= 2u64 { y + 1u64 } else { y }
+    let hour: u64 = sod / 3600u64
+    let min: u64 = (sod % 3600u64) / 60u64
+    let sec: u64 = sod % 60u64
+    let out: str = ""
+    push_4d(mut out, year)
+    out.push("-")
+    push_2d(mut out, month)
+    out.push("-")
+    push_2d(mut out, day)
+    out.push("T")
+    push_2d(mut out, hour)
+    out.push(":")
+    push_2d(mut out, min)
+    out.push(":")
+    push_2d(mut out, sec)
+    out.push("Z")
+    out
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    loop {
+        if out.len() >= width { break }
+        out.push(" ")
+    }
+    out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out: str = ""
+    loop (need: u64 = width - s.len()) {
+        if need == 0u64 { break }
+        out.push(" ")
+        continue(need - 1u64)
+    }
+    out.push(s)
+    out
+}
+
+priv fn savings_pct_str(raw: u64, packed: u64) -> str {
+    if raw == 0u64 { return "0.0%" }
+    let neg = packed > raw
+    let diff = if neg { packed - raw } else { raw - packed }
+    let tenths: u64 = if diff <= u64.MAX / 1000u64 {
+        (diff * 1000u64 + raw / 2u64) / raw
+    } else {
+        diff / (raw / 1000u64)
+    }
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let out: str = if neg && tenths > 0u64 { "+" } else { "" }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out.push("%")
+    out
+}
+
+priv fn help_text() -> str {
+    let out: str = "bld ${BLD_VERSION} — tiny, fast macOS archiving & compression (blood ${BLOOD_TOOLCHAIN_PIN})\n\n"
+    out.push("USAGE:\n")
+    out.push("  bld <command> [options] <inputs...>\n")
+    out.push("  bld --help | --version\n\n")
+    out.push("COMMANDS:\n")
+    out.push("  compress, c        Create an archive from files or folders\n")
+    out.push("  extract,  x        Extract an archive (auto-detects format; blocks Zip Slip)\n")
+    out.push("  list,     l, ls    List archive entries\n")
+    out.push("  test,     t        Verify archive integrity without extracting\n")
+    out.push("  info               Show archive format, MIME/UTI, size, and entry summary\n")
+    out.push("  formats            Show supported formats and live tool availability\n")
+    out.push("  split              Split a file into .001, .002, ... byte parts\n")
+    out.push("  rejoin             Rejoin .001, .002, ... byte parts\n")
+    out.push("  help               Show this help text\n")
+    out.push("  version            Show bld and Blood/libarchive versions\n\n")
+    out.push("OPTIONS:\n")
+    out.push("  -f, --format NAME      zip|tar|tar.gz|tar.bz2|tar.xz|tar.zst|gz|bz2|xz|lz4|br|lzfse|aar|aea|dmg|lzip|xar|iso|7z|zst|rar\n")
+    out.push("  -l, --level LEVEL      0..5 | store|fastest|fast|normal|better|ultra (default: normal)\n")
+    out.push("  -o, --output PATH      Output archive path or file target\n")
+    out.push("  -C, --dir PATH         Destination directory for extraction\n")
+    out.push("  -p, --password PW      Password (warns about ps exposure; never logged)\n")
+    out.push("      --password-stdin   Read password from stdin (first line)\n")
+    out.push("      --password-file P  Read password from file (first line)\n")
+    out.push("      --aes256           Require genuine AES-256 encryption (fail closed)\n")
+    out.push("  -s, --split SIZE       Split size (e.g. 64KB, 5 MB, 1.5 GiB)\n")
+    out.push("      --exclude-mac      Skip ._* / .DS_Store / __MACOSX (default)\n")
+    out.push("      --keep-mac         Keep macOS resource forks and metadata\n")
+    out.push("      --verify           Verify archive integrity after creation (default)\n")
+    out.push("      --no-verify        Skip post-creation verification\n")
+    out.push("      --trash            Move originals to Trash ONLY after verified success\n")
+    out.push("      --separate         Archive each input item separately\n")
+    out.push("      --select PATH      Extract only PATH (repeatable)\n")
+    out.push("      --force            Overwrite existing output/destination files\n")
+    out.push("      --json             Emit NDJSON (schema 1) to stdout\n")
+    out.push("      --no-progress      Suppress stderr progress indicator\n")
+    out.push("  -v, --verbose          Print backend details (never passwords)\n")
+    out.push("  -h, --help             Show this help text\n")
+    out.push("      --version          Show version info\n")
+    out
+}

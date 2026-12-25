@@ -1,0 +1,537 @@
+/// Comprehensive unit tests for `bld.core` (`src/core.blood`).
+namespace bld.core
+
+// ============================================================================
+// 1. Format Registry & Capability Matrix
+// ============================================================================
+
+test "format registry contains all core and optional formats" {
+    let all = all_formats()
+    assert all.len() == 21
+
+    let zip = format_spec(.Zip)
+    assert zip.name == "zip"
+    assert zip.extension == ".zip"
+    assert zip.can_read && zip.can_write && zip.can_browse_fast
+    assert zip.encryption_mode == .Aes256Zip
+    assert zip.min_password_len == 1
+    assert zip.split_mode == .ByteSplit
+    assert zip.multi_file && zip.supports_mac_meta_exclude
+    assert zip.required_tool == ""
+    assert zip.shortcut_hint == "⌃⇧Z"
+
+    let aea = format_spec(.Aea)
+    assert aea.encryption_mode == .AeaScrypt
+    assert aea.min_password_len == 17
+    assert !aea.multi_file
+    assert !aea.supports_mac_meta_exclude
+    assert aea.shortcut_hint == "⌃⇧E"
+    assert aea.required_tool == ""
+    assert aea.can_read && aea.can_write
+
+    let sz = format_spec(.SevenZ)
+    assert sz.encryption_mode == .Aes2567z
+    assert sz.min_password_len == 1
+    assert sz.split_mode == .ByteSplit
+    assert sz.required_tool == "7zz"
+    assert sz.brew_hint == "brew install sevenzip"
+    assert sz.can_read && sz.can_write && sz.can_browse_fast
+
+    let zstd = format_spec(.Zstd)
+    assert zstd.required_tool == "zstd"
+    assert zstd.brew_hint == "brew install zstd"
+    assert !zstd.multi_file
+    assert zstd.split_mode == .ByteSplit
+
+    let rar = format_spec(.Rar)
+    assert rar.can_read && !rar.can_write
+    assert rar.required_tool == "unrar"
+    assert rar.brew_hint == "brew install rar"
+    assert rar.encryption_mode == .None
+    assert rar.split_mode == .None
+
+    let br = format_spec(.Br)
+    assert br.required_tool == ""
+    assert br.can_read && br.can_write
+    assert !br.multi_file
+
+    let lz4 = format_spec(.Lz4)
+    assert lz4.required_tool == ""
+    assert lz4.can_read && lz4.can_write
+
+    let lzfse = format_spec(.Lzfse)
+    assert lzfse.required_tool == ""
+    assert lzfse.can_read && lzfse.can_write
+
+    let lzip = format_spec(.Lzip)
+    assert lzip.required_tool == ""
+    assert lzip.can_read && lzip.can_write
+
+    let xar = format_spec(.Xar)
+    assert xar.required_tool == ""
+    assert xar.can_read && xar.can_write && xar.can_browse_fast
+
+    let iso = format_spec(.Iso)
+    assert iso.required_tool == ""
+    assert iso.can_read && iso.can_write && iso.can_browse_fast
+}
+
+test "format_from_name handles aliases and case" {
+    assert format_from_name("ZIP") == .Some(.Zip)
+    assert format_from_name(".tar.gz") == .Some(.TarGz)
+    assert format_from_name("tgz") == .Some(.TarGz)
+    assert format_from_name("tbz2") == .Some(.TarBz2)
+    assert format_from_name("txz") == .Some(.TarXz)
+    assert format_from_name("tzst") == .Some(.TarZst)
+    assert format_from_name("7zip") == .Some(.SevenZ)
+    assert format_from_name("brotli") == .Some(.Br)
+    assert format_from_name("gzip") == .Some(.Gz)
+    assert format_from_name(".日本語") == .None
+    assert format_from_name("unknown") == .None
+}
+
+// ============================================================================
+// 2. Compression Level Slider Mapping
+// ============================================================================
+
+test "compression slider maps all 6 stops per format" {
+    assert compression_stop_label(0) == "Store"
+    assert compression_stop_label(1) == "Fastest"
+    assert compression_stop_label(2) == "Fast"
+    assert compression_stop_label(3) == "Normal"
+    assert compression_stop_label(4) == "Better"
+    assert compression_stop_label(5) == "Ultra"
+
+    assert map_compression_level(.Zip, 0).backend_level == 0
+    assert map_compression_level(.Zip, 1).backend_level == 1
+    assert map_compression_level(.Zip, 2).backend_level == 3
+    assert map_compression_level(.Zip, 3).backend_level == 6
+    assert map_compression_level(.Zip, 4).backend_level == 7
+    assert map_compression_level(.Zip, 5).backend_level == 9
+
+    assert map_compression_level(.Bz2, 0).backend_level == 1
+    assert map_compression_level(.Bz2, 5).backend_level == 9
+
+    let xz_ultra = map_compression_level(.TarXz, 5)
+    assert xz_ultra.backend_level == 9
+    assert xz_ultra.extreme
+
+    let zstd_ultra = map_compression_level(.Zstd, 5)
+    assert zstd_ultra.backend_level == 22
+    assert zstd_ultra.extreme
+
+    assert map_compression_level(.Br, 0).backend_level == 0
+    assert map_compression_level(.Br, 5).backend_level == 11
+
+    assert map_compression_level(.SevenZ, 3).backend_level == 5
+    assert map_compression_level(.SevenZ, 5).backend_level == 9
+
+    assert map_compression_level(.Aea, 0).algo_name == "raw"
+    assert map_compression_level(.Aea, 3).algo_name == "lzfse"
+    assert map_compression_level(.Aea, 5).algo_name == "lzma"
+
+    assert map_compression_level(.Dmg, 0).algo_name == "UDRO"
+    assert map_compression_level(.Dmg, 3).algo_name == "UDZO"
+    assert map_compression_level(.Dmg, 5).algo_name == "ULMO"
+
+    // Out-of-range stop clamps to Ultra (5)
+    assert map_compression_level(.Zip, 99).stop == 5
+    assert map_compression_level(.Zip, 99).backend_level == 9
+}
+
+// ============================================================================
+// 3. Strict Job Validation (Fail-Closed)
+// ============================================================================
+
+test "validate_job accepts valid core zip aes256 without external tools" {
+    let tools: [str] = []
+    let req = JobRequest {
+        op: .Compress,
+        format: .Zip,
+        input_count: 2,
+        level_stop: 3,
+        encrypt: true,
+        password: "secret",
+        password_repeat: "secret",
+        split_spec: "5 MB"
+    }
+    let res = validate_job(req, tools)
+    assert res.is_ok()
+    let .Ok(job) = res else { return }
+    assert job.effective_format == .Zip
+    assert job.encrypted
+    assert job.encryption_mode == .Aes256Zip
+    assert job.split_bytes == 5_000_000u64
+    assert job.split_mode == .ByteSplit
+}
+
+test "validate_job fails closed on encryption mismatch, short aea password, and unsupported format" {
+    let tools: [str] = []
+
+    // Encryption on TAR -> rejected
+    let tar_plain = validate_job(JobRequest {
+        op: .Compress, format: .Tar, input_count: 1
+    }, tools)
+    assert tar_plain.is_ok()
+
+    let tar_enc = validate_job(JobRequest {
+        op: .Compress, format: .Tar, input_count: 1,
+        encrypt: true, password: "abc", password_repeat: "abc"
+    }, tools)
+    let .Err(e1) = tar_enc else { assert false; return }
+    assert e1.code == "ENCRYPTION_NOT_SUPPORTED"
+    assert e1.exit_code == EXIT_CRYPTO_ERROR
+
+    // Password mismatch -> rejected
+    let mismatch = validate_job(JobRequest {
+        op: .Compress, format: .Zip, input_count: 1,
+        encrypt: true, password: "abc", password_repeat: "xyz"
+    }, tools)
+    let .Err(e2) = mismatch else { assert false; return }
+    assert e2.code == "PASSWORD_MISMATCH"
+
+    // AEA password <= 16 chars -> rejected
+    let aea_short = validate_job(JobRequest {
+        op: .Compress, format: .Aea, input_count: 1,
+        encrypt: true, password: "1234567890123456", password_repeat: "1234567890123456"
+    }, tools)
+    let .Err(e3) = aea_short else { assert false; return }
+    assert e3.code == "PASSWORD_TOO_SHORT"
+
+    // AEA password 17 chars -> accepted
+    let aea_ok = validate_job(JobRequest {
+        op: .Compress, format: .Aea, input_count: 1,
+        encrypt: true, password: "12345678901234567", password_repeat: "12345678901234567"
+    }, tools)
+    assert aea_ok.is_ok()
+}
+
+test "validate_job fails closed on missing required tools with brew hints" {
+    let none: [str] = []
+
+    let sz = validate_job(JobRequest {
+        op: .Compress, format: .SevenZ, input_count: 1,
+        encrypt: true, password: "pw", password_repeat: "pw"
+    }, none)
+    let .Err(e1) = sz else { assert false; return }
+    assert e1.exit_code == EXIT_MISSING_TOOL
+    assert e1.hint == "brew install sevenzip"
+
+    let zstd = validate_job(JobRequest {
+        op: .Compress, format: .Zstd, input_count: 1
+    }, none)
+    let .Err(e2) = zstd else { assert false; return }
+    assert e2.exit_code == EXIT_MISSING_TOOL
+    assert e2.hint == "brew install zstd"
+
+    let rar = validate_job(JobRequest {
+        op: .Extract, format: .Rar, input_count: 1
+    }, none)
+    let .Err(e3) = rar else { assert false; return }
+    assert e3.exit_code == EXIT_MISSING_TOOL
+    assert e3.hint == "brew install rar"
+
+    // RAR write rejected even if unrar exists
+    let with_unrar: [str] = ["unrar"]
+    let rar_write = validate_job(JobRequest {
+        op: .Compress, format: .Rar, input_count: 1
+    }, with_unrar)
+    let .Err(e4) = rar_write else { assert false; return }
+    assert e4.code == "WRITE_NOT_SUPPORTED"
+
+    // 7z accepted when 7zz present
+    let with_7zz: [str] = ["7zz"]
+    let sz_ok = validate_job(JobRequest {
+        op: .Compress, format: .SevenZ, input_count: 1,
+        encrypt: true, password: "pw", password_repeat: "pw"
+    }, with_7zz)
+    assert sz_ok.is_ok()
+}
+
+test "validate_job handles multi-file single-stream rejection and tar auto-wrap" {
+    let tools: [str] = []
+
+    // Multi-file gz without auto-wrap -> rejected
+    let bad = validate_job(JobRequest {
+        op: .Compress, format: .Gz, input_count: 2, auto_wrap_tar: false
+    }, tools)
+    let .Err(e) = bad else { assert false; return }
+    assert e.code == "MULTI_FILE_NOT_SUPPORTED"
+
+    // Multi-file gz with auto-wrap -> TarGz
+    let ok = validate_job(JobRequest {
+        op: .Compress, format: .Gz, input_count: 2, auto_wrap_tar: true
+    }, tools)
+    let .Ok(job) = ok else { assert false; return }
+    assert job.effective_format == .TarGz
+    assert job.auto_wrapped_tar
+
+    // Single directory on raw lzfse even with auto_wrap -> rejected (no tar.lzfse in registry)
+    let no_wrap = validate_job(JobRequest {
+        op: .Compress, format: .Lzfse, input_count: 1, has_directory: true, auto_wrap_tar: true
+    }, tools)
+    assert no_wrap.is_err()
+
+    // Directory / multi-file on single-file AEA -> rejected
+    let aea_dir = validate_job(JobRequest {
+        op: .Compress, format: .Aea, input_count: 1, has_directory: true,
+        encrypt: true, password: "12345678901234567", password_repeat: "12345678901234567"
+    }, tools)
+    let .Err(ae) = aea_dir else { assert false; return }
+    assert ae.code == "MULTI_FILE_NOT_SUPPORTED"
+
+    let aea_multi = validate_job(JobRequest {
+        op: .Compress, format: .Aea, input_count: 2,
+        encrypt: true, password: "12345678901234567", password_repeat: "12345678901234567"
+    }, tools)
+    assert aea_multi.is_err()
+}
+
+test "validate_job validates split sizes" {
+    let tools: [str] = []
+
+    let too_small = validate_job(JobRequest {
+        op: .Compress, format: .Zip, input_count: 1, split_spec: "1 KB"
+    }, tools)
+    let .Err(e1) = too_small else { assert false; return }
+    assert e1.code == "SPLIT_TOO_SMALL"
+
+    let no_split = validate_job(JobRequest {
+        op: .Compress, format: .Aea, input_count: 1, split_spec: "5 MB"
+    }, tools)
+    let .Err(e2) = no_split else { assert false; return }
+    assert e2.code == "SPLIT_NOT_SUPPORTED"
+
+    let bad_fmt = validate_job(JobRequest {
+        op: .Compress, format: .Zip, input_count: 1, split_spec: "5 ZB"
+    }, tools)
+    let .Err(e3) = bad_fmt else { assert false; return }
+    assert e3.code == "INVALID_SPLIT_SIZE"
+}
+
+// ============================================================================
+// 4. Archive Format Detection by Extension
+// ============================================================================
+
+test "detect_format_by_extension handles compound and split names" {
+    assert detect_format_by_extension("/tmp/app.tar.gz") == .Some(.TarGz)
+    assert detect_format_by_extension("/tmp/APP.TGZ") == .Some(.TarGz)
+    assert detect_format_by_extension("backup.tar.bz2") == .Some(.TarBz2)
+    assert detect_format_by_extension("backup.tbz2") == .Some(.TarBz2)
+    assert detect_format_by_extension("src.tar.xz") == .Some(.TarXz)
+    assert detect_format_by_extension("src.txz") == .Some(.TarXz)
+    assert detect_format_by_extension("data.tar.zst") == .Some(.TarZst)
+    assert detect_format_by_extension("data.tzst") == .Some(.TarZst)
+    assert detect_format_by_extension("big.zip.001") == .Some(.Zip)
+    assert detect_format_by_extension("big.z01") == .Some(.Zip)
+    assert detect_format_by_extension("big.7z.001") == .Some(.SevenZ)
+    assert detect_format_by_extension("big.tar.gz.001") == .Some(.TarGz)
+    assert detect_format_by_extension("movie.part1.rar") == .Some(.Rar)
+    assert detect_format_by_extension("movie.PART002.RAR") == .Some(.Rar)
+    assert detect_format_by_extension("notes.part.rar") == .Some(.Rar)
+    assert detect_format_by_extension("image.dmg") == .Some(.Dmg)
+    assert detect_format_by_extension("secret.aea") == .Some(.Aea)
+    assert detect_format_by_extension("bundle.aar") == .Some(.Aar)
+    assert detect_format_by_extension("pkg.xar") == .Some(.Xar)
+    assert detect_format_by_extension("disc.iso") == .Some(.Iso)
+    assert detect_format_by_extension("blob.lzfse") == .Some(.Lzfse)
+    assert detect_format_by_extension("blob.lz4") == .Some(.Lz4)
+    assert detect_format_by_extension("blob.br") == .Some(.Br)
+    assert detect_format_by_extension("blob.lz") == .Some(.Lzip)
+
+    // Directory extension must not leak to inner plain file
+    assert detect_format_by_extension("/tmp/dir.zip/readme.txt") == .None
+    assert detect_format_by_extension("plain.txt") == .None
+    assert detect_format_by_extension("") == .None
+}
+
+// ============================================================================
+// 5. Safe Extraction Path Validator
+// ============================================================================
+
+test "validate_extract_path allows clean relative paths and normalizes" {
+    let r1 = validate_extract_path("src/main.blood", "/tmp/out")
+    assert r1 == .Ok("/tmp/out/src/main.blood")
+
+    let r2 = validate_extract_path("./docs/readme.md", "/tmp/out/")
+    assert r2 == .Ok("/tmp/out/docs/readme.md")
+
+    let r3 = validate_extract_path("dir/sub/", "/tmp/out")
+    assert r3 == .Ok("/tmp/out/dir/sub")
+
+    let r4 = validate_extract_path("日本語 file.txt", "/tmp/out")
+    assert r4 == .Ok("/tmp/out/日本語 file.txt")
+
+    let r5 = validate_extract_path("dir/café/résumé.pdf", "/tmp/out")
+    assert r5 == .Ok("/tmp/out/dir/café/résumé.pdf")
+
+    assert is_safe_extract_path("a/b/c.txt", "/tmp/out")
+}
+
+test "validate_extract_path rejects traversal, absolute, drive, nul, control, backslash" {
+    assert validate_extract_path("", "/tmp/out") == .Err(.Empty)
+    assert validate_extract_path("/etc/passwd", "/tmp/out") == .Err(.Absolute)
+    assert validate_extract_path("../evil", "/tmp/out") == .Err(.ParentEscape)
+    assert validate_extract_path("a/../../evil", "/tmp/out") == .Err(.ParentEscape)
+    assert validate_extract_path("a/../b", "/tmp/out") == .Err(.ParentEscape)
+    assert validate_extract_path("C:foo.txt", "/tmp/out") == .Err(.DrivePrefix)
+    assert validate_extract_path("c:/windows/win.ini", "/tmp/out") == .Err(.DrivePrefix)
+    assert validate_extract_path("dir/D:stream", "/tmp/out") == .Err(.DrivePrefix)
+    assert validate_extract_path("a\\b\\c", "/tmp/out") == .Err(.Backslash)
+    assert validate_extract_path("a\0b", "/tmp/out") == .Err(.NulByte)
+    assert validate_extract_path("a\nb", "/tmp/out") == .Err(.ControlChar)
+    assert validate_extract_path("a\x1fb", "/tmp/out") == .Err(.ControlChar)
+    assert validate_extract_path("a\x7fb", "/tmp/out") == .Err(.ControlChar)
+    assert validate_extract_path(".", "/tmp/out") == .Err(.EmptyAfterNormalize)
+    assert validate_extract_path("././", "/tmp/out") == .Err(.EmptyAfterNormalize)
+    assert validate_extract_path("ok.txt", "") == .Err(.InvalidRoot)
+    assert !is_safe_extract_path("../../etc/shadow", "/tmp/out")
+}
+
+test "is_mac_metadata_path detects Apple metadata entries" {
+    assert !is_mac_metadata_path(".gitignore")
+    assert is_mac_metadata_path("._foo.txt")
+    assert is_mac_metadata_path("dir/._bar.png")
+    assert is_mac_metadata_path(".DS_Store")
+    assert is_mac_metadata_path("src/.DS_Store")
+    assert is_mac_metadata_path("__MACOSX/src/a.txt")
+    assert !is_mac_metadata_path("src/main.blood")
+}
+
+// ============================================================================
+// 6. Byte Size Parser & Formatter
+// ============================================================================
+
+test "parse_byte_size handles SI, IEC, decimals, and errors" {
+    assert parse_byte_size("0") == .Ok(0u64)
+    assert parse_byte_size("1024") == .Ok(1024u64)
+    assert parse_byte_size("5 MB") == .Ok(5_000_000u64)
+    assert parse_byte_size("5MB") == .Ok(5_000_000u64)
+    assert parse_byte_size("500KB") == .Ok(500_000u64)
+    assert parse_byte_size("1.5G") == .Ok(1_500_000_000u64)
+    assert parse_byte_size("0.5 MB") == .Ok(500_000u64)
+    assert parse_byte_size("1.5 GiB") == .Ok(1_610_612_736u64)
+    assert parse_byte_size("2 MiB") == .Ok(2_097_152u64)
+    assert parse_byte_size("512 KiB") == .Ok(524_288u64)
+    assert parse_byte_size("  2.5 tb  ") == .Ok(2_500_000_000_000u64)
+
+    assert parse_byte_size("") == .Err(.Empty)
+    assert parse_byte_size("-5 MB") == .Err(.Negative)
+    assert parse_byte_size("MB") == .Err(.InvalidNumber)
+    assert parse_byte_size("10 ZB") == .Err(.InvalidUnit)
+    assert parse_byte_size("5 µB") == .Err(.InvalidUnit)
+    assert parse_byte_size("99999999999999999999999") == .Err(.Overflow)
+}
+
+test "format_byte_size formats SI values cleanly with rollover" {
+    assert format_byte_size(0) == "0 B"
+    assert format_byte_size(512) == "512 B"
+    assert format_byte_size(1_000) == "1 KB"
+    assert format_byte_size(12_400_000) == "12.4 MB"
+    assert format_byte_size(5_000_000) == "5 MB"
+    assert format_byte_size(999_999) == "1 MB"
+    assert format_byte_size(1_500_000_000) == "1.5 GB"
+    assert format_byte_size(2_500_000_000_000) == "2.5 TB"
+}
+
+// ============================================================================
+// 7. Trash Safety State Machine
+// ============================================================================
+
+test "decide_trash enforces strict safety invariant" {
+    // Allowed: exit 0, parts closed, verify not requested
+    assert can_trash_originals(0, true, false, false)
+    assert decide_trash(TrashInputs {
+        exit_code: 0, all_parts_closed: true, verify_requested: false, verify_passed: false
+    }) == .CanTrash
+
+    // Allowed: exit 0, parts closed, verify requested AND passed
+    assert can_trash_originals(0, true, true, true)
+
+    // Blocked: non-zero exit
+    assert !can_trash_originals(1, true, true, true)
+    assert decide_trash(TrashInputs {
+        exit_code: 6, all_parts_closed: true, verify_requested: true, verify_passed: false
+    }) == .KeepOriginals { reason: .NonZeroExit }
+
+    // Blocked: parts not closed
+    assert !can_trash_originals(0, false, false, false)
+    assert decide_trash(TrashInputs {
+        exit_code: 0, all_parts_closed: false, verify_requested: false, verify_passed: false
+    }) == .KeepOriginals { reason: .PartsNotClosed }
+
+    // Blocked: verify requested but failed
+    assert !can_trash_originals(0, true, true, false)
+    assert decide_trash(TrashInputs {
+        exit_code: 0, all_parts_closed: true, verify_requested: true, verify_passed: false
+    }) == .KeepOriginals { reason: .VerificationFailed }
+
+    // Blocked: cancelled
+    assert decide_trash(TrashInputs {
+        exit_code: 0, all_parts_closed: true, verify_requested: false, verify_passed: false,
+        cancelled: true
+    }) == .KeepOriginals { reason: .Cancelled }
+
+    // Blocked: source identity changed (lstat TOCTOU race)
+    assert decide_trash(TrashInputs {
+        exit_code: 0, all_parts_closed: true, verify_requested: true, verify_passed: true,
+        source_identity_unchanged: false
+    }) == .KeepOriginals { reason: .SourceIdentityChanged }
+}
+
+// ============================================================================
+// 8. JSON / NDJSON Escaping & Event Formatters
+// ============================================================================
+
+test "json_escape escapes special and control characters" {
+    assert json_escape("hello") == "hello"
+    assert json_escape("a\"b\\c\nd\re\tf") == "a\\\"b\\\\c\\nd\\re\\tf"
+    assert json_escape("x\x01y\x08z\x0cw") == "x\\u0001y\\bz\\fw"
+    assert json_escape("café ⌃⇧Z") == "café ⌃⇧Z"
+    assert json_quote("src/core.blood") == "\"src/core.blood\""
+}
+
+test "ndjson event formatters emit valid schema 1 lines without passwords" {
+    let prog = ndjson_progress(50, 100, 1024, "a/\"b\".txt")
+    assert prog == "{\"schema\":1,\"event\":\"progress\",\"bytes_done\":50,\"bytes_total\":100,\"percent\":50.0,\"rate_bps\":1024,\"current\":\"a/\\\"b\\\".txt\"}"
+
+    let ent = ndjson_entry("src/main.blood", false, 1000, 400, true, "aes-256", "2026-12-25T00:00:00Z", "deflate", false)
+    assert ent.contains("\"event\":\"entry\"")
+    assert ent.contains("\"ratio\":0.600")
+    assert ent.contains("\"encrypted\":true")
+    assert ent.contains("\"unsafe_path\":false")
+
+    let expanded = ndjson_entry("rand.bin", false, 1000, 1250, false, "none", "", "store", false)
+    assert expanded.contains("\"ratio\":-0.250")
+
+    let res = ndjson_result(true, 0, "out.zip", 1000, 250, true, false, 42, 0)
+    assert res == "{\"schema\":1,\"event\":\"result\",\"ok\":true,\"exit_code\":0,\"output\":\"out.zip\",\"bytes_in\":1000,\"bytes_out\":250,\"ratio\":0.750,\"verified\":true,\"trashed\":false,\"elapsed_ms\":42,\"warnings\":0}"
+
+    let err = ndjson_error("SEVENZIP_MISSING", "needs 7zz", "brew install sevenzip", 4)
+    assert err == "{\"schema\":1,\"event\":\"error\",\"code\":\"SEVENZIP_MISSING\",\"message\":\"needs 7zz\",\"hint\":\"brew install sevenzip\",\"exit_code\":4}"
+
+    let tools: [str] = ["zstd"]
+    let fmts = ndjson_formats(tools)
+    assert fmts.starts_with("{\"schema\":1,\"event\":\"formats\",\"formats\":[")
+    assert fmts.contains("\"name\":\"zip\"")
+    assert fmts.contains("\"name\":\"zstd\"")
+    assert fmts.contains("\"name\":\"7z\"")
+    assert fmts.contains("\"brew_hint\":\"brew install sevenzip\"")
+}
+
+test "sanitize_argv_for_log redacts passwords" {
+    let raw: [str] = ["7zz", "a", "-P", "pw1", "--password", "hunter2", "-password-value=supersecret", "--password=abc", "out.7z"]
+    let clean = sanitize_argv_for_log(raw)
+    assert clean.len() == raw.len()
+    assert clean[2] == "-P"
+    assert clean[3] == "[REDACTED]"
+    assert clean[4] == "--password"
+    assert clean[5] == "[REDACTED]"
+    assert clean[6] == "-password-value=[REDACTED]"
+    assert clean[7] == "--password=[REDACTED]"
+    assert clean[8] == "out.7z"
+
+    let utf8_args: [str] = ["bld", "--password=pässword-123"]
+    let utf8_clean = sanitize_argv_for_log(utf8_args)
+    assert utf8_clean[1] == "--password=[REDACTED]"
+}

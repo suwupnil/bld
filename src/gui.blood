@@ -1,0 +1,387 @@
+/// Hybrid AppKit + Metal macOS GUI entrypoint for `bld`.
+///
+/// Wires the native ObjC/Metal shell (`native/shim_gui.m`) to pure domain logic in
+/// `bld.core` via `@c_fn` callbacks (called on the AppKit main thread). Blocking archive
+/// operations execute on a dedicated background serial queue inside the native shell so
+/// UI controls and the 60 fps Metal backdrop/progress shaders stay completely responsive.
+namespace bld.gui
+
+extern service GuiShim {
+    fn abi_version() -> u32 = "bld_gui_abi_version";
+    fn probe_tool_mask() -> u32 = "bld_gui_probe_tool_mask";
+    fn launch_ex(
+        open_path: std.ffi.CStr,
+        stage_path: std.ffi.CStr,
+        screenshot_path: std.ffi.CStr,
+        shader_path: std.ffi.CStr,
+        initial_mode: i32,
+        initial_log_open: i32,
+        initial_map_mode: i32,
+        preview_progress_milli: i32,
+        smoke_delay_ms: i32,
+        smoke_quit: i32
+    ) -> i32 = "bld_gui_launch_ex";
+    fn diag_append(msg: std.ffi.CStr) = "bld_diag_append";
+}
+
+// ============================================================================
+// Format ID conversion: bld.core.FormatId <-> native/bld_shim.h enum bld_format
+// ============================================================================
+
+fn format_id_to_c(id: bld.core.FormatId) -> i32 {
+    match id {
+        .Zip => 1
+        .Tar => 2
+        .TarGz => 3
+        .TarBz2 => 4
+        .TarXz => 5
+        .Gz => 6
+        .Bz2 => 7
+        .Xz => 8
+        .Lz4 => 9
+        .Br => 10
+        .Lzfse => 11
+        .Lzip => 13
+        .Xar => 14
+        .Iso => 15
+        .SevenZ => 16
+        .TarZst => 17
+        .Zstd => 18
+        .Rar => 19
+        .Aar => 20
+        .Aea => 21
+        .Dmg => 22
+    }
+}
+
+fn format_id_from_c(code: i32) -> Option<bld.core.FormatId> {
+    match code {
+        1 => .Some(.Zip)
+        2 => .Some(.Tar)
+        3 => .Some(.TarGz)
+        4 => .Some(.TarBz2)
+        5 => .Some(.TarXz)
+        6 => .Some(.Gz)
+        7 => .Some(.Bz2)
+        8 => .Some(.Xz)
+        9 => .Some(.Lz4)
+        10 => .Some(.Br)
+        11 => .Some(.Lzfse)
+        13 => .Some(.Lzip)
+        14 => .Some(.Xar)
+        15 => .Some(.Iso)
+        16 => .Some(.SevenZ)
+        17 => .Some(.TarZst)
+        18 => .Some(.Zstd)
+        19 => .Some(.Rar)
+        20 => .Some(.Aar)
+        21 => .Some(.Aea)
+        22 => .Some(.Dmg)
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Bounded C-string helpers (safe, zero-panic, NUL-terminated)
+// ============================================================================
+
+fn read_c_bytes(ptr: std.ffi.Ptr<u8>, len: u64) -> str needs { std.Unsafe } {
+    if ptr.is_null() || len == 0 {
+        return ""
+    }
+    let limit: u64 = if len > 8192 { 8192 } else { len }
+    let v: Vec<u8> = Vec.with_capacity(limit)
+    loop (i: u64 = 0) {
+        if i >= limit { break () }
+        let b: u8 = ptr.add(i).read()
+        if b == 0 { break () }
+        v.push(b)
+        continue(i + 1)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+fn write_c_str(dst: std.ffi.MutPtr<u8>, cap: u64, src: str) -> i32 needs { std.Unsafe } {
+    if dst.is_null() || cap == 0 {
+        return 0
+    }
+    let max_copy: u64 = if src.len() < cap - 1 { src.len() } else { cap - 1 }
+    loop (i: u64 = 0) {
+        if i >= max_copy { break () }
+        dst.add(i).write(src.byte(i))
+        continue(i + 1)
+    }
+    dst.add(max_copy).write(0u8)
+    max_copy.to_i32()
+}
+
+// ============================================================================
+// @c_fn callbacks invoked from native/shim_gui.m on the AppKit main thread
+// ============================================================================
+
+@c_fn("bld_gui_core_detect_format")
+pub fn core_detect_format(path_ptr: std.ffi.Ptr<u8>, path_len: u64) -> i32 {
+    let path = provide { std.Unsafe } { read_c_bytes(path_ptr, path_len) }
+    match bld.core.detect_format_by_extension(path) {
+        .Some(id) => format_id_to_c(id)
+        .None => 0
+    }
+}
+
+@c_fn("bld_gui_core_parse_split_size")
+pub fn core_parse_split_size(
+    text_ptr: std.ffi.Ptr<u8>,
+    text_len: u64,
+    bytes_out: std.ffi.MutPtr<u64>,
+    err_out: std.ffi.MutPtr<u8>,
+    err_cap: u64
+) -> i32 {
+    let text = provide { std.Unsafe } { read_c_bytes(text_ptr, text_len) }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        provide { std.Unsafe } {
+            if !bytes_out.is_null() { bytes_out.write(0u64) }
+            let _ = write_c_str(err_out, err_cap, "")
+        }
+        return 0
+    }
+    match bld.core.parse_byte_size(trimmed) {
+        .Ok(val) => {
+            if val < bld.core.MIN_SPLIT_BYTES {
+                provide { std.Unsafe } {
+                    if !bytes_out.is_null() { bytes_out.write(0u64) }
+                    let _ = write_c_str(err_out, err_cap, "Minimum split size is 64 KB")
+                }
+                return -1
+            }
+            provide { std.Unsafe } {
+                if !bytes_out.is_null() { bytes_out.write(val) }
+                let _ = write_c_str(err_out, err_cap, "")
+            }
+            1
+        }
+        .Err(err) => {
+            let msg = bld.core.SizeParseError.message(err)
+            provide { std.Unsafe } {
+                if !bytes_out.is_null() { bytes_out.write(0u64) }
+                let _ = write_c_str(err_out, err_cap, msg)
+            }
+            -1
+        }
+    }
+}
+
+@c_fn("bld_gui_core_format_bytes")
+pub fn core_format_bytes(bytes: u64, out: std.ffi.MutPtr<u8>, cap: u64) -> i32 {
+    let formatted = bld.core.format_byte_size(bytes)
+    provide { std.Unsafe } { write_c_str(out, cap, formatted) }
+}
+
+@c_fn("bld_gui_core_decide_trash")
+pub fn core_decide_trash(
+    exit_code: i32,
+    all_parts_closed: i32,
+    verify_requested: i32,
+    verify_passed: i32
+) -> i32 {
+    if bld.core.can_trash_originals(
+        exit_code,
+        all_parts_closed != 0,
+        verify_requested != 0,
+        verify_passed != 0
+    ) { 1 } else { 0 }
+}
+
+@c_fn("bld_gui_core_level_label")
+pub fn core_level_label(
+    format_code: i32,
+    stop: i32,
+    out: std.ffi.MutPtr<u8>,
+    cap: u64
+) -> i32 {
+    let clamped_stop: u8 = if stop < 0 { 0u8 } else if stop > 5 { 5u8 } else { stop.to_u8() }
+    let label = match format_id_from_c(format_code) {
+        .Some(fmt) => {
+            let m = bld.core.map_compression_level(fmt, clamped_stop)
+            if m.algo_name == "none" {
+                "no compression"
+            } else if m.algo_name == "UDRO" || m.algo_name == "ULFO" || m.algo_name == "UDZO" || m.algo_name == "ULMO" {
+                m.algo_name
+            } else if m.algo_name == "raw" || m.algo_name == "lz4" || m.algo_name == "lzfse" || m.algo_name == "zlib" || m.algo_name == "lzma" {
+                m.algo_name
+            } else if m.extreme {
+                "${m.algo_name} · -${m.backend_level}e"
+            } else {
+                "${m.algo_name} · -${m.backend_level}"
+            }
+        }
+        .None => bld.core.compression_stop_label(clamped_stop)
+    }
+    provide { std.Unsafe } { write_c_str(out, cap, label) }
+}
+
+// ============================================================================
+// CLI arg parsing for the GUI binary (`--open`, `--smoke-screenshot`, etc.)
+// ============================================================================
+
+fn parse_i32_simple(s: str, fallback: i32) -> i32 {
+    let t = s.trim()
+    if t.is_empty() { return fallback }
+    let res: (i64, bool) = loop (i: u64 = 0, acc: i64 = 0, ok: bool = true) {
+        if i >= t.len() { break (acc, ok) }
+        let b = t.byte(i)
+        if b < '0' || b > '9' { break (0i64, false) }
+        let next = acc * 10i64 + (b - '0').to_i64()
+        if next > 60_000i64 { break (60_000i64, true) }
+        continue(i + 1, next, true)
+    }
+    if res.1 { res.0.to_i32() } else { fallback }
+}
+
+fn parse_progress_milli(s: str) -> i32 {
+    let t = s.trim()
+    if t.is_empty() { return -1 }
+    let int_part: (i64, u64, bool) = loop (i: u64 = 0, acc: i64 = 0, saw_digit: bool = false) {
+        if i >= t.len() { break (acc, i, saw_digit) }
+        let b = t.byte(i)
+        if b == '.' { break (acc, i + 1, saw_digit) }
+        if b < '0' || b > '9' { return -1 }
+        let next = acc * 10i64 + (b - '0').to_i64()
+        if next > 1000i64 { return -1 }
+        continue(i + 1, next, true)
+    }
+    let frac_res: (i64, bool) = loop (i: u64 = int_part.1, acc: i64 = 0, scale: i64 = 100, saw_f: bool = false) {
+        if i >= t.len() { break (acc, saw_f) }
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return -1 }
+        let add: i64 = if scale >= 1 { (b - '0').to_i64() * scale } else { 0i64 }
+        let next_scale: i64 = if scale >= 1 { scale / 10i64 } else { 0i64 }
+        continue(i + 1, acc + add, next_scale, true)
+    }
+    if !int_part.2 && !frac_res.1 { return -1 }
+    let milli: i64 = int_part.0 * 1000i64 + frac_res.0
+    if milli < 0i64 { 0 } else if milli > 1000i64 { 1000 } else { milli.to_i32() }
+}
+
+fn print_line(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")? } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let open_path: str = ""
+    let stage_path: str = ""
+    let screenshot_path: str = ""
+    let shader_path: str = ""
+    let initial_mode: i32 = -1
+    let initial_log_open: i32 = 0
+    let initial_map_mode: i32 = 0
+    let preview_progress_milli: i32 = -1
+    let smoke_delay_ms: i32 = 650
+    let smoke_quit: i32 = 0
+    let saw_help: bool = false
+    let saw_version: bool = false
+    let explicitly_no_quit: bool = false
+
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break () }
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            saw_help = true
+            continue(i + 1)
+        } else if a == "--version" {
+            saw_version = true
+            continue(i + 1)
+        } else if a == "--browse" {
+            initial_mode = 1
+            continue(i + 1)
+        } else if a == "--compress" {
+            initial_mode = 0
+            continue(i + 1)
+        } else if a == "--map" {
+            initial_map_mode = 1
+            initial_mode = 1
+            continue(i + 1)
+        } else if a == "--logs" || a == "--log" {
+            initial_log_open = 1
+            continue(i + 1)
+        } else if a == "--no-quit" {
+            explicitly_no_quit = true
+            continue(i + 1)
+        } else if a == "--open" && i + 1 < n {
+            open_path = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--stage" && i + 1 < n {
+            stage_path = args[i + 1].clone()
+            if initial_mode < 0 { initial_mode = 0 }
+            continue(i + 2)
+        } else if a == "--progress" && i + 1 < n {
+            preview_progress_milli = parse_progress_milli(args[i + 1].clone())
+            continue(i + 2)
+        } else if a == "--smoke-screenshot" && i + 1 < n {
+            screenshot_path = args[i + 1].clone()
+            if !explicitly_no_quit { smoke_quit = 1 }
+            continue(i + 2)
+        } else if a == "--shaders" && i + 1 < n {
+            shader_path = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--delay" && i + 1 < n {
+            smoke_delay_ms = parse_i32_simple(args[i + 1].clone(), 650)
+            continue(i + 2)
+        } else if !a.starts_with("-") && open_path.is_empty() {
+            open_path = a
+            continue(i + 1)
+        } else {
+            continue(i + 1)
+        }
+    }
+
+    if saw_help {
+        print_line("bld GUI (macOS AppKit + Metal)")
+        print_line("Usage: bld [FILE|ARCHIVE] [--open PATH] [--stage PATH] [--browse|--compress] [--map]")
+        print_line("           [--logs] [--progress 0..1] [--smoke-screenshot PATH] [--delay MS] [--shaders PATH] [--no-quit]")
+        return
+    }
+    if saw_version {
+        print_line("bld 0.1.0 (gui abi v1, blood 0.0.22)")
+        return
+    }
+
+    provide { std.mem.Arena, GuiShim } {
+        let open_c = try { std.ffi.CStr.from_str(open_path)? } catch {
+            std.Malformed { .. } => c""
+        }
+        let stage_c = try { std.ffi.CStr.from_str(stage_path)? } catch {
+            std.Malformed { .. } => c""
+        }
+        let shot_c = try { std.ffi.CStr.from_str(screenshot_path)? } catch {
+            std.Malformed { .. } => c""
+        }
+        let shader_c = try { std.ffi.CStr.from_str(shader_path)? } catch {
+            std.Malformed { .. } => c""
+        }
+        let abi = GuiShim.abi_version()
+        let boot_msg = try {
+            std.ffi.CStr.from_str("bld GUI booted (gui_abi=${abi})")?
+        } catch {
+            std.Malformed { .. } => c"bld GUI booted"
+        }
+        GuiShim.diag_append(boot_msg)
+        let rc = GuiShim.launch_ex(
+            open_c,
+            stage_c,
+            shot_c,
+            shader_c,
+            initial_mode,
+            initial_log_open,
+            initial_map_mode,
+            preview_progress_milli,
+            smoke_delay_ms,
+            smoke_quit
+        )
+        let _ = rc
+    }
+}

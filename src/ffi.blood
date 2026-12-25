@@ -1,0 +1,980 @@
+/// Safe Blood FFI wrappers over `native/bld_shim.h` (ABI version 1).
+///
+/// Links ONLY `native/shim_archive.c`, `native/shim_platform.c`, system `libarchive.2.dylib`,
+/// and system `libcompression.dylib` — zero AppKit/Metal/Foundation/Homebrew dependencies.
+namespace bld.ffi
+
+// ============================================================================
+// Constants mirroring native/bld_shim.h
+// ============================================================================
+
+pub const BLD_SHIM_ABI_VERSION: u32 = 1u32
+pub const BLD_DIAG_MAX_LEN: u64 = 16384u64
+pub const BLD_TOOL_PATH_MAX: u64 = 512u64
+pub const BLD_ENTRY_PATH_MAX: u64 = 1024u64
+pub const BLD_AEA_MIN_PW_LEN: u64 = 17u64
+
+pub const BLD_OK: i32 = 0
+pub const BLD_ERR_INVALID_ARG: i32 = -1
+pub const BLD_ERR_IO: i32 = -2
+pub const BLD_ERR_ARCHIVE: i32 = -3
+pub const BLD_ERR_BAD_PASSWORD: i32 = -4
+pub const BLD_ERR_PASSWORD_SHORT: i32 = -5
+pub const BLD_ERR_UNSUPPORTED: i32 = -6
+pub const BLD_ERR_MISSING_TOOL: i32 = -7
+pub const BLD_ERR_ZIP_SLIP: i32 = -8
+pub const BLD_ERR_CANCELLED: i32 = -9
+pub const BLD_ERR_TIMEOUT: i32 = -10
+pub const BLD_ERR_CORRUPT: i32 = -11
+pub const BLD_ERR_EXEC: i32 = -12
+pub const BLD_ERR_IDENTITY_CHANGED: i32 = -13
+pub const BLD_ERR_NOMEM: i32 = -14
+pub const BLD_ERR_NOT_FOUND: i32 = -15
+pub const BLD_ERR_PARTIAL: i32 = -16
+
+pub const BLD_FMT_AUTO: i32 = 0
+pub const BLD_FMT_ZIP: i32 = 1
+pub const BLD_FMT_TAR: i32 = 2
+pub const BLD_FMT_TAR_GZ: i32 = 3
+pub const BLD_FMT_TAR_BZ2: i32 = 4
+pub const BLD_FMT_TAR_XZ: i32 = 5
+pub const BLD_FMT_GZ: i32 = 6
+pub const BLD_FMT_BZ2: i32 = 7
+pub const BLD_FMT_XZ: i32 = 8
+pub const BLD_FMT_LZ4: i32 = 9
+pub const BLD_FMT_BR: i32 = 10
+pub const BLD_FMT_LZFSE: i32 = 11
+pub const BLD_FMT_LZMA: i32 = 12
+pub const BLD_FMT_LZIP: i32 = 13
+pub const BLD_FMT_XAR: i32 = 14
+pub const BLD_FMT_ISO9660: i32 = 15
+pub const BLD_FMT_7Z: i32 = 16
+pub const BLD_FMT_TAR_ZST: i32 = 17
+pub const BLD_FMT_ZST: i32 = 18
+pub const BLD_FMT_RAR: i32 = 19
+pub const BLD_FMT_AAR: i32 = 20
+pub const BLD_FMT_AEA: i32 = 21
+pub const BLD_FMT_DMG: i32 = 22
+
+pub const BLD_ENC_NONE: i32 = 0
+pub const BLD_ENC_AES256_ZIP: i32 = 1
+pub const BLD_ENC_AEA_SCRYPT: i32 = 2
+pub const BLD_ENC_AES256_7Z: i32 = 3
+pub const BLD_ENC_AES256_DMG: i32 = 4
+
+pub const BLD_TOOL_7ZZ: i32 = 0
+pub const BLD_TOOL_7Z: i32 = 1
+pub const BLD_TOOL_ZSTD: i32 = 2
+pub const BLD_TOOL_BROTLI: i32 = 3
+pub const BLD_TOOL_LZ4: i32 = 4
+pub const BLD_TOOL_XZ: i32 = 5
+pub const BLD_TOOL_UNRAR: i32 = 6
+pub const BLD_TOOL_LZIP: i32 = 7
+pub const BLD_TOOL_COUNT: i32 = 8
+
+// ============================================================================
+// Public Safe Blood Types
+// ============================================================================
+
+pub struct FfiError {
+    code: i32
+    name: str
+    detail: str
+}
+
+pub struct EntryInfo {
+    path: str
+    size: u64
+    packed_size: u64
+    mtime: i64
+    mode: u32
+    is_dir: bool
+    is_encrypted: bool
+    is_symlink: bool
+    link_target: str
+}
+
+pub struct ArchiveStats {
+    entry_count: u64
+    dir_count: u64
+    file_count: u64
+    symlink_count: u64
+    encrypted_count: u64
+    total_bytes: u64
+    packed_bytes: u64
+    skipped_mac_meta: u64
+    rejected_paths: u64
+    checksum_fnv32: u32
+}
+
+pub struct ToolInfo {
+    tool_id: i32
+    found: bool
+    name: str
+    path: str
+    version: str
+}
+
+pub struct FileIdentity {
+    dev: u64
+    ino: u64
+    size: i64
+    mtime_sec: i64
+    mtime_nsec: i64
+    mode: u32
+    valid: bool
+}
+
+pub struct ExecResult {
+    rc: i32
+    exit_code: i32
+    term_signal: i32
+    timed_out: bool
+    cancelled: bool
+    duration_ms: u64
+    stdout: str
+    stderr: str
+}
+
+pub struct CreateOpts {
+    format: i32
+    level: i32
+    encrypt_mode: i32
+    strip_mac_metadata: bool
+    verify_after: bool
+    password: str
+}
+
+pub struct ExtractOpts {
+    format: i32
+    strip_mac_metadata: bool
+    overwrite: bool
+    password: str
+}
+
+// ============================================================================
+// Raw @repr(C) ABI Structs (matching native/bld_shim.h byte-for-byte)
+// ============================================================================
+
+@repr(C) @derive(Copy)
+pub struct RawEntry {
+    path: [u8; 1024]
+    size: i64
+    packed_size: i64
+    mtime: i64
+    mode: u32
+    is_dir: i32
+    is_encrypted: i32
+    is_symlink: i32
+    link_target: [u8; 1024]
+}
+
+@repr(C) @derive(Copy)
+pub struct RawCreateOpts {
+    format: i32
+    level: i32
+    encrypt_mode: i32
+    strip_mac_metadata: i32
+    verify_after: i32
+    pad0: i32
+    password: u64
+    progress_cb: u64
+    progress_ctx: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct RawExtractOpts {
+    format: i32
+    strip_mac_metadata: i32
+    overwrite: i32
+    pad0: i32
+    password: u64
+    progress_cb: u64
+    progress_ctx: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct RawArchiveStats {
+    entry_count: u64
+    dir_count: u64
+    file_count: u64
+    symlink_count: u64
+    encrypted_count: u64
+    total_bytes: u64
+    packed_bytes: u64
+    skipped_mac_meta: u64
+    rejected_paths: u64
+    checksum_fnv32: u32
+    reserved: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct RawToolInfo {
+    tool_id: i32
+    found: i32
+    name: [u8; 32]
+    path: [u8; 512]
+    version: [u8; 128]
+}
+
+@repr(C) @derive(Copy)
+pub struct RawFileIdentity {
+    dev: u64
+    ino: u64
+    size: i64
+    mtime_sec: i64
+    mtime_nsec: i64
+    mode: u32
+    valid: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct RawExecResult {
+    rc: i32
+    exit_code: i32
+    term_signal: i32
+    timed_out: i32
+    cancelled: i32
+    pad0: i32
+    duration_ms: u64
+}
+
+// ============================================================================
+// Extern C Service Declarations
+// ============================================================================
+
+pub extern service BldShim {
+    // Diagnostics
+    fn diag_clear() = "bld_diag_clear";
+    fn diag_append(msg: std.ffi.CStr) = "bld_diag_append";
+    fn diag_copy(mut dst: [u8]) -> std.ffi.CSize = "bld_diag_copy";
+    fn diag_last_error(mut dst: [u8]) -> std.ffi.CSize = "bld_diag_last_error";
+    fn err_name(err_code: i32) -> std.ffi.CStr = "bld_err_name";
+    fn shim_abi_version() -> u32 = "bld_shim_abi_version";
+
+    // Platform
+    fn exec_argv(
+        @ptr argv: [u64],
+        argc: std.ffi.CSize,
+        @ptr stdin_data: [u8],
+        stdin_len: std.ffi.CSize,
+        @ptr mut stdout_buf: [u8],
+        stdout_cap: std.ffi.CSize,
+        mut stdout_len_out: u64,
+        @ptr mut stderr_buf: [u8],
+        stderr_cap: std.ffi.CSize,
+        mut stderr_len_out: u64,
+        timeout_ms: u32,
+        cancel_cb: u64,
+        cancel_ctx: u64,
+        mut result_out: RawExecResult
+    ) -> i32 = "bld_exec_argv";
+
+    fn secret_tmpfile_create(
+        secret: std.ffi.CStr,
+        @ptr mut path_out: [u8],
+        path_cap: std.ffi.CSize
+    ) -> i32 = "bld_secret_tmpfile_create";
+    fn secret_tmpfile_destroy(path: std.ffi.CStr) = "bld_secret_tmpfile_destroy";
+
+    fn tool_probe_one(tool_id: i32, mut out: RawToolInfo) -> i32 = "bld_tool_probe_one";
+    fn tool_find_path(
+        tool_id: i32,
+        @ptr mut path_out: [u8],
+        path_cap: std.ffi.CSize
+    ) -> i32 = "bld_tool_find_path";
+
+    fn path_is_safe_extract(raw_path: [u8]) -> i32 = "bld_path_is_safe_extract";
+    fn symlink_target_is_safe(entry_path: std.ffi.CStr, link_target: std.ffi.CStr) -> i32 = "bld_symlink_target_is_safe";
+    fn is_mac_metadata_path(path: std.ffi.CStr) -> i32 = "bld_is_mac_metadata_path";
+
+    fn split_file(
+        src_path: std.ffi.CStr,
+        part_size: u64,
+        out_prefix: std.ffi.CStr,
+        mut parts_written_out: u32,
+        progress_cb: u64,
+        progress_ctx: u64
+    ) -> i32 = "bld_split_file";
+
+    fn rejoin_files(
+        first_part_path: std.ffi.CStr,
+        dst_path: std.ffi.CStr,
+        mut bytes_written_out: u64,
+        progress_cb: u64,
+        progress_ctx: u64
+    ) -> i32 = "bld_rejoin_files";
+
+    fn file_lstat_identity(path: std.ffi.CStr, mut out: RawFileIdentity) -> i32 = "bld_file_lstat_identity";
+    fn trash_if_unchanged(path: std.ffi.CStr, expected: RawFileIdentity) -> i32 = "bld_trash_if_unchanged";
+
+    // Archive & raw streams
+    fn libarchive_version() -> std.ffi.CStr = "bld_libarchive_version";
+
+    fn archive_create(
+        archive_path: std.ffi.CStr,
+        @ptr input_paths: [u64],
+        input_count: std.ffi.CSize,
+        opts: RawCreateOpts,
+        mut stats_out: RawArchiveStats
+    ) -> i32 = "bld_archive_create";
+
+    fn archive_create_libarchive(
+        archive_path: std.ffi.CStr,
+        @ptr input_paths: [u64],
+        input_count: std.ffi.CSize,
+        opts: RawCreateOpts,
+        mut stats_out: RawArchiveStats
+    ) -> i32 = "bld_archive_create_libarchive";
+
+    fn archive_list(
+        archive_path: std.ffi.CStr,
+        format: i32,
+        password: std.ffi.CStr,
+        entry_cb: std.ffi.CFn<fn(u64, std.ffi.Ptr<RawEntry>) -> i32>,
+        entry_ctx: u64,
+        mut stats_out: RawArchiveStats
+    ) -> i32 = "bld_archive_list";
+
+    @c_symbol("bld_ffi_entry_cb")
+    fn entry_cb_sym() -> std.ffi.CFn<fn(u64, std.ffi.Ptr<RawEntry>) -> i32>;
+
+    fn archive_extract(
+        archive_path: std.ffi.CStr,
+        dest_dir: std.ffi.CStr,
+        @ptr target_paths: [u64],
+        target_count: std.ffi.CSize,
+        opts: RawExtractOpts,
+        mut stats_out: RawArchiveStats
+    ) -> i32 = "bld_archive_extract";
+
+    fn archive_verify(
+        archive_path: std.ffi.CStr,
+        format: i32,
+        password: std.ffi.CStr,
+        progress_cb: u64,
+        progress_ctx: u64,
+        mut stats_out: RawArchiveStats
+    ) -> i32 = "bld_archive_verify";
+
+    fn stream_compress(
+        src_path: std.ffi.CStr,
+        dst_path: std.ffi.CStr,
+        format: i32,
+        level: i32,
+        progress_cb: u64,
+        progress_ctx: u64,
+        mut bytes_out: u64
+    ) -> i32 = "bld_stream_compress";
+
+    fn stream_decompress(
+        src_path: std.ffi.CStr,
+        dst_path: std.ffi.CStr,
+        format: i32,
+        progress_cb: u64,
+        progress_ctx: u64,
+        mut bytes_out: u64
+    ) -> i32 = "bld_stream_decompress";
+}
+
+// ============================================================================
+// Callback Trampoline for bld_archive_list
+// ============================================================================
+
+@c_fn("bld_ffi_entry_cb")
+pub fn bld_ffi_entry_cb(ctx: u64, entry_ptr: std.ffi.Ptr<RawEntry>) -> i32 {
+    if ctx == 0u64 || entry_ptr.is_null() { return 0i32 }
+    let e: RawEntry = provide { std.Unsafe } { entry_ptr.read() }
+    let items: Vec<EntryInfo> = std.hot.box_take<Vec<EntryInfo>>(ctx)
+    items.push(raw_entry_to_info(e))
+    std.hot.box_put<Vec<EntryInfo>>(ctx, move items)
+    0i32
+}
+
+// ============================================================================
+// Mapping Helpers
+// ============================================================================
+
+pub fn format_id_to_c(id: bld.core.FormatId) -> i32 {
+    match id {
+        .Zip => BLD_FMT_ZIP
+        .Tar => BLD_FMT_TAR
+        .TarGz => BLD_FMT_TAR_GZ
+        .TarBz2 => BLD_FMT_TAR_BZ2
+        .TarXz => BLD_FMT_TAR_XZ
+        .TarZst => BLD_FMT_TAR_ZST
+        .Gz => BLD_FMT_GZ
+        .Bz2 => BLD_FMT_BZ2
+        .Xz => BLD_FMT_XZ
+        .Lz4 => BLD_FMT_LZ4
+        .Br => BLD_FMT_BR
+        .Lzfse => BLD_FMT_LZFSE
+        .Aar => BLD_FMT_AAR
+        .Aea => BLD_FMT_AEA
+        .Dmg => BLD_FMT_DMG
+        .Lzip => BLD_FMT_LZIP
+        .Xar => BLD_FMT_XAR
+        .Iso => BLD_FMT_ISO9660
+        .SevenZ => BLD_FMT_7Z
+        .Zstd => BLD_FMT_ZST
+        .Rar => BLD_FMT_RAR
+    }
+}
+
+pub fn enc_mode_to_c(m: bld.core.EncryptionMode) -> i32 {
+    match m {
+        .None => BLD_ENC_NONE
+        .Aes256Zip => BLD_ENC_AES256_ZIP
+        .AeaScrypt => BLD_ENC_AEA_SCRYPT
+        .Aes2567z => BLD_ENC_AES256_7Z
+    }
+}
+
+pub fn is_raw_stream_c_format(fmt: i32) -> bool {
+    fmt == BLD_FMT_GZ || fmt == BLD_FMT_BZ2 || fmt == BLD_FMT_XZ || fmt == BLD_FMT_LZ4
+        || fmt == BLD_FMT_BR || fmt == BLD_FMT_LZFSE || fmt == BLD_FMT_LZMA
+        || fmt == BLD_FMT_LZIP || fmt == BLD_FMT_ZST
+}
+
+pub fn exit_code_for_err(code: i32) -> i32 {
+    match code {
+        0 => bld.core.EXIT_OK
+        -1 => bld.core.EXIT_USAGE_ERROR
+        -2 => bld.core.EXIT_IO_ERROR
+        -3 => bld.core.EXIT_GENERAL_ERROR
+        -4 => bld.core.EXIT_CRYPTO_ERROR
+        -5 => bld.core.EXIT_CRYPTO_ERROR
+        -6 => bld.core.EXIT_UNSUPPORTED_OPTION
+        -7 => bld.core.EXIT_MISSING_TOOL
+        -8 => bld.core.EXIT_UNSAFE_PATH
+        -9 => bld.core.EXIT_CANCELLED
+        -10 => bld.core.EXIT_GENERAL_ERROR
+        -11 => bld.core.EXIT_VERIFY_FAILED
+        -12 => bld.core.EXIT_GENERAL_ERROR
+        -13 => bld.core.EXIT_TRASH_FAILED
+        -15 => bld.core.EXIT_IO_ERROR
+        -16 => bld.core.EXIT_PARTIAL_BATCH
+        _ => bld.core.EXIT_GENERAL_ERROR
+    }
+}
+
+// ============================================================================
+// Safe Public Wrappers
+// ============================================================================
+
+pub fn abi_version() -> u32 needs { BldShim } {
+    BldShim.shim_abi_version()
+}
+
+pub fn libarchive_version() -> str needs { BldShim } {
+    let c = BldShim.libarchive_version()
+    cstr_to_str_lossy(c)
+}
+
+pub fn err_name(code: i32) -> str needs { BldShim } {
+    let c = BldShim.err_name(code)
+    cstr_to_str_lossy(c)
+}
+
+pub fn diag_clear() needs { BldShim } {
+    BldShim.diag_clear()
+}
+
+pub fn diag_append(msg: str) needs { BldShim } {
+    provide { std.mem.Arena } {
+        match to_cstr(msg) {
+            .Ok(c) => BldShim.diag_append(c)
+            .Err(_) => ()
+        }
+    }
+}
+
+pub fn diag_copy() -> str needs { BldShim } {
+    let buf: Vec<u8> = Vec.filled(BLD_DIAG_MAX_LEN, 0u8)
+    let n = BldShim.diag_copy(mut buf).to_u64()
+    bytes_to_str_lossy(buf, n)
+}
+
+pub fn diag_last_error() -> str needs { BldShim } {
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let n = BldShim.diag_last_error(mut buf).to_u64()
+    bytes_to_str_lossy(buf, n)
+}
+
+pub fn probe_tool(tool_id: i32) -> ToolInfo needs { BldShim } {
+    let raw = zero_raw_tool_info()
+    let rc = BldShim.tool_probe_one(tool_id, mut raw)
+    if rc != BLD_OK {
+        return ToolInfo { tool_id: tool_id, found: false, name: "", path: "", version: "" }
+    }
+    ToolInfo {
+        tool_id: raw.tool_id,
+        found: raw.found != 0,
+        name: fixed_cstr_to_str_32(raw.name),
+        path: fixed_cstr_to_str_512(raw.path),
+        version: fixed_cstr_to_str_128(raw.version)
+    }
+}
+
+pub fn probe_all_tools() -> Vec<ToolInfo> needs { BldShim } {
+    let out: Vec<ToolInfo> = Vec.with_capacity(BLD_TOOL_COUNT.to_u64())
+    for id in 0..BLD_TOOL_COUNT {
+        out.push(probe_tool(id))
+    }
+    out
+}
+
+pub fn available_tool_names() -> Vec<str> needs { BldShim } {
+    let tools = probe_all_tools()
+    let out: Vec<str> = Vec.new()
+    for t in tools {
+        if t.found && !t.name.is_empty() {
+            out.push(t.name.clone())
+        }
+    }
+    out
+}
+
+pub fn find_tool_path(tool_id: i32) -> Option<str> needs { BldShim } {
+    let buf: Vec<u8> = Vec.filled(BLD_TOOL_PATH_MAX, 0u8)
+    let rc = BldShim.tool_find_path(tool_id, mut buf, std.ffi.CSize.from_u64(BLD_TOOL_PATH_MAX))
+    if rc != BLD_OK { return .None }
+    let s = cbuf_to_str_lossy(buf)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+pub fn secret_tmpfile_create(secret: str) -> Result<str, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let c_secret = match to_cstr(secret) {
+            .Ok(c) => c
+            .Err(e) => { return .Err(e) }
+        }
+        let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+        let rc = BldShim.secret_tmpfile_create(c_secret, mut buf, std.ffi.CSize.from_u64(256u64))
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(cbuf_to_str_lossy(buf))
+    }
+}
+
+pub fn secret_tmpfile_destroy(path: str) needs { BldShim } {
+    if path.is_empty() { return }
+    provide { std.mem.Arena } {
+        match to_cstr(path) {
+            .Ok(c) => BldShim.secret_tmpfile_destroy(c)
+            .Err(_) => ()
+        }
+    }
+}
+
+pub fn exec_argv(argv: [str], stdin_data: [u8], timeout_ms: u32) -> ExecResult needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ptrs: Vec<u64> = Vec.with_capacity(argv.len())
+        for a in argv {
+            match to_cstr(a) {
+                .Ok(c) => ptrs.push(c.as_ptr())
+                .Err(_) => {
+                    return ExecResult {
+                        rc: BLD_ERR_INVALID_ARG,
+                        exit_code: -1,
+                        term_signal: 0,
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 0u64,
+                        stdout: "",
+                        stderr: "invalid NUL byte in argv"
+                    }
+                }
+            }
+        }
+        let obuf: Vec<u8> = Vec.filled(65536u64, 0u8)
+        let ebuf: Vec<u8> = Vec.filled(16384u64, 0u8)
+        let olen: u64 = 0u64
+        let elen: u64 = 0u64
+        let res = RawExecResult {
+            rc: 0, exit_code: -1, term_signal: 0, timed_out: 0, cancelled: 0, pad0: 0, duration_ms: 0u64
+        }
+        let rc = BldShim.exec_argv(
+            ptrs,
+            std.ffi.CSize.from_u64(ptrs.len()),
+            stdin_data,
+            std.ffi.CSize.from_u64(stdin_data.len()),
+            mut obuf,
+            std.ffi.CSize.from_u64(65536u64),
+            mut olen,
+            mut ebuf,
+            std.ffi.CSize.from_u64(16384u64),
+            mut elen,
+            timeout_ms,
+            0u64,
+            0u64,
+            mut res
+        )
+        ExecResult {
+            rc: rc,
+            exit_code: res.exit_code,
+            term_signal: res.term_signal,
+            timed_out: res.timed_out != 0,
+            cancelled: res.cancelled != 0,
+            duration_ms: res.duration_ms,
+            stdout: bytes_to_str_lossy(obuf, olen),
+            stderr: bytes_to_str_lossy(ebuf, elen)
+        }
+    }
+}
+
+pub fn path_is_safe_extract(raw_path: str) -> bool needs { BldShim } {
+    BldShim.path_is_safe_extract(raw_path) != 0
+}
+
+pub fn symlink_target_is_safe(entry_path: str, link_target: str) -> bool needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ce = match to_cstr(entry_path) { .Ok(c) => c, .Err(_) => { return false } }
+        let ct = match to_cstr(link_target) { .Ok(c) => c, .Err(_) => { return false } }
+        BldShim.symlink_target_is_safe(ce, ct) != 0
+    }
+}
+
+pub fn is_mac_metadata_path(path: str) -> bool needs { BldShim } {
+    provide { std.mem.Arena } {
+        match to_cstr(path) {
+            .Ok(c) => BldShim.is_mac_metadata_path(c) != 0
+            .Err(_) => false
+        }
+    }
+}
+
+pub fn split_file(src_path: str, part_size: u64, out_prefix: str) -> Result<u32, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cs = match to_cstr(src_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cp = match to_cstr(out_prefix) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let parts: u32 = 0u32
+        let rc = BldShim.split_file(cs, part_size, cp, mut parts, 0u64, 0u64)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(parts)
+    }
+}
+
+pub fn rejoin_files(first_part_path: str, dst_path: str) -> Result<u64, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cf = match to_cstr(first_part_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cd = match to_cstr(dst_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let written: u64 = 0u64
+        let rc = BldShim.rejoin_files(cf, cd, mut written, 0u64, 0u64)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(written)
+    }
+}
+
+pub fn file_lstat_identity(path: str) -> Result<FileIdentity, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cp = match to_cstr(path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let raw = RawFileIdentity { dev: 0u64, ino: 0u64, size: 0i64, mtime_sec: 0i64, mtime_nsec: 0i64, mode: 0u32, valid: 0u32 }
+        let rc = BldShim.file_lstat_identity(cp, mut raw)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(FileIdentity {
+            dev: raw.dev,
+            ino: raw.ino,
+            size: raw.size,
+            mtime_sec: raw.mtime_sec,
+            mtime_nsec: raw.mtime_nsec,
+            mode: raw.mode,
+            valid: raw.valid != 0u32
+        })
+    }
+}
+
+pub fn trash_if_unchanged(path: str, expected: FileIdentity) -> Result<(), FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cp = match to_cstr(path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let raw = RawFileIdentity {
+            dev: expected.dev,
+            ino: expected.ino,
+            size: expected.size,
+            mtime_sec: expected.mtime_sec,
+            mtime_nsec: expected.mtime_nsec,
+            mode: expected.mode,
+            valid: if expected.valid { 1u32 } else { 0u32 }
+        }
+        let rc = BldShim.trash_if_unchanged(cp, raw)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(())
+    }
+}
+
+pub fn archive_create(archive_path: str, input_paths: [str], opts: CreateOpts) -> Result<ArchiveStats, FfiError> needs { BldShim } {
+    archive_create_inner(archive_path, input_paths, opts, false)
+}
+
+pub fn archive_create_libarchive(archive_path: str, input_paths: [str], opts: CreateOpts) -> Result<ArchiveStats, FfiError> needs { BldShim } {
+    archive_create_inner(archive_path, input_paths, opts, true)
+}
+
+priv fn archive_create_inner(archive_path: str, input_paths: [str], opts: CreateOpts, libarchive_only: bool) -> Result<ArchiveStats, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ca = match to_cstr(archive_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let ptrs: Vec<u64> = Vec.with_capacity(input_paths.len())
+        for p in input_paths {
+            match to_cstr(p) {
+                .Ok(c) => ptrs.push(c.as_ptr())
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        let pw_ptr: u64 = if opts.password.is_empty() {
+            0u64
+        } else {
+            match to_cstr(opts.password) {
+                .Ok(c) => c.as_ptr()
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        let raw_opts = RawCreateOpts {
+            format: opts.format,
+            level: opts.level,
+            encrypt_mode: opts.encrypt_mode,
+            strip_mac_metadata: if opts.strip_mac_metadata { 1 } else { 0 },
+            verify_after: if opts.verify_after { 1 } else { 0 },
+            pad0: 0,
+            password: pw_ptr,
+            progress_cb: 0u64,
+            progress_ctx: 0u64
+        }
+        let raw_stats = zero_raw_stats()
+        let rc = if libarchive_only {
+            BldShim.archive_create_libarchive(ca, ptrs, std.ffi.CSize.from_u64(ptrs.len()), raw_opts, mut raw_stats)
+        } else {
+            BldShim.archive_create(ca, ptrs, std.ffi.CSize.from_u64(ptrs.len()), raw_opts, mut raw_stats)
+        }
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(raw_stats_to_safe(raw_stats))
+    }
+}
+
+pub fn archive_list(archive_path: str, format: i32, password: str) -> Result<(Vec<EntryInfo>, ArchiveStats), FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ca = match to_cstr(archive_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cpw = if password.is_empty() {
+            c""
+        } else {
+            match to_cstr(password) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        }
+        let entries: Vec<EntryInfo> = Vec.new()
+        let box_id = std.hot.box_new<Vec<EntryInfo>>(move entries)
+        let raw_stats = zero_raw_stats()
+        let cb = BldShim.entry_cb_sym()
+        let rc = BldShim.archive_list(ca, format, cpw, cb, box_id, mut raw_stats)
+        let collected: Vec<EntryInfo> = std.hot.box_take<Vec<EntryInfo>>(box_id)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok((collected, raw_stats_to_safe(raw_stats)))
+    }
+}
+
+pub fn archive_extract(archive_path: str, dest_dir: str, target_paths: [str], opts: ExtractOpts) -> Result<ArchiveStats, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ca = match to_cstr(archive_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cd = match to_cstr(dest_dir) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let ptrs: Vec<u64> = Vec.with_capacity(target_paths.len())
+        for t in target_paths {
+            match to_cstr(t) {
+                .Ok(c) => ptrs.push(c.as_ptr())
+                .Err(e) => { return .Err(e) }
+            }
+        }
+        let pw_ptr: u64 = if opts.password.is_empty() {
+            0u64
+        } else {
+            match to_cstr(opts.password) { .Ok(c) => c.as_ptr(), .Err(e) => { return .Err(e) } }
+        }
+        let raw_opts = RawExtractOpts {
+            format: opts.format,
+            strip_mac_metadata: if opts.strip_mac_metadata { 1 } else { 0 },
+            overwrite: if opts.overwrite { 1 } else { 0 },
+            pad0: 0,
+            password: pw_ptr,
+            progress_cb: 0u64,
+            progress_ctx: 0u64
+        }
+        let raw_stats = zero_raw_stats()
+        let rc = BldShim.archive_extract(ca, cd, ptrs, std.ffi.CSize.from_u64(ptrs.len()), raw_opts, mut raw_stats)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(raw_stats_to_safe(raw_stats))
+    }
+}
+
+pub fn archive_verify(archive_path: str, format: i32, password: str) -> Result<ArchiveStats, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let ca = match to_cstr(archive_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cpw = if password.is_empty() {
+            c""
+        } else {
+            match to_cstr(password) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        }
+        let raw_stats = zero_raw_stats()
+        let rc = BldShim.archive_verify(ca, format, cpw, 0u64, 0u64, mut raw_stats)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(raw_stats_to_safe(raw_stats))
+    }
+}
+
+pub fn stream_compress(src_path: str, dst_path: str, format: i32, level: i32) -> Result<u64, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cs = match to_cstr(src_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cd = match to_cstr(dst_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let out_bytes: u64 = 0u64
+        let rc = BldShim.stream_compress(cs, cd, format, level, 0u64, 0u64, mut out_bytes)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(out_bytes)
+    }
+}
+
+pub fn stream_decompress(src_path: str, dst_path: str, format: i32) -> Result<u64, FfiError> needs { BldShim } {
+    provide { std.mem.Arena } {
+        let cs = match to_cstr(src_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let cd = match to_cstr(dst_path) { .Ok(c) => c, .Err(e) => { return .Err(e) } }
+        let out_bytes: u64 = 0u64
+        let rc = BldShim.stream_decompress(cs, cd, format, 0u64, 0u64, mut out_bytes)
+        if rc != BLD_OK { return .Err(make_err(rc)) }
+        .Ok(out_bytes)
+    }
+}
+
+// ============================================================================
+// Private Conversion Helpers
+// ============================================================================
+
+priv fn to_cstr(s: str) -> Result<std.ffi.CStr, FfiError> needs { std.mem.Arena } {
+    try {
+        .Ok(std.ffi.CStr.from_str(s)?)
+    } catch {
+        std.Malformed { .. } => .Err(FfiError {
+            code: BLD_ERR_INVALID_ARG,
+            name: "BLD_ERR_INVALID_ARG",
+            detail: "String contains an interior NUL byte."
+        })
+    }
+}
+
+priv fn make_err(code: i32) -> FfiError needs { BldShim } {
+    let nm = err_name(code)
+    let dt = diag_last_error()
+    FfiError { code: code, name: nm, detail: dt }
+}
+
+priv fn cstr_to_str_lossy(c: std.ffi.CStr) -> str {
+    try {
+        c.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn bytes_to_str_lossy(buf: [u8], len: u64) -> str {
+    let lim = if len < buf.len() { len } else { buf.len() }
+    if lim == 0u64 { return "" }
+    let v: Vec<u8> = Vec.with_capacity(lim)
+    for i in 0..lim {
+        v.push(buf[i])
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn cbuf_to_str_lossy(buf: [u8]) -> str {
+    let n = std.bytes.find_byte(buf, 0u64, buf.len(), 0u8)
+    bytes_to_str_lossy(buf, n)
+}
+
+priv fn fixed_cstr_to_str_32(arr: [u8; 32]) -> str {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..32u64 {
+        let b = arr[i]
+        if b == 0u8 { break }
+        v.push(b)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn fixed_cstr_to_str_128(arr: [u8; 128]) -> str {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..128u64 {
+        let b = arr[i]
+        if b == 0u8 { break }
+        v.push(b)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn fixed_cstr_to_str_512(arr: [u8; 512]) -> str {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..512u64 {
+        let b = arr[i]
+        if b == 0u8 { break }
+        v.push(b)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn fixed_cstr_to_str_1024(arr: [u8; 1024]) -> str {
+    let v: Vec<u8> = Vec.new()
+    for i in 0..1024u64 {
+        let b = arr[i]
+        if b == 0u8 { break }
+        v.push(b)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+priv fn raw_entry_to_info(e: RawEntry) -> EntryInfo {
+    let sz: u64 = if e.size < 0i64 { 0u64 } else { e.size.to_u64() }
+    let pk: u64 = if e.packed_size < 0i64 { 0u64 } else { e.packed_size.to_u64() }
+    EntryInfo {
+        path: fixed_cstr_to_str_1024(e.path),
+        size: sz,
+        packed_size: pk,
+        mtime: e.mtime,
+        mode: e.mode,
+        is_dir: e.is_dir != 0,
+        is_encrypted: e.is_encrypted != 0,
+        is_symlink: e.is_symlink != 0,
+        link_target: fixed_cstr_to_str_1024(e.link_target)
+    }
+}
+
+priv fn raw_stats_to_safe(s: RawArchiveStats) -> ArchiveStats {
+    ArchiveStats {
+        entry_count: s.entry_count,
+        dir_count: s.dir_count,
+        file_count: s.file_count,
+        symlink_count: s.symlink_count,
+        encrypted_count: s.encrypted_count,
+        total_bytes: s.total_bytes,
+        packed_bytes: s.packed_bytes,
+        skipped_mac_meta: s.skipped_mac_meta,
+        rejected_paths: s.rejected_paths,
+        checksum_fnv32: s.checksum_fnv32
+    }
+}
+
+priv fn zero_raw_stats() -> RawArchiveStats {
+    RawArchiveStats {
+        entry_count: 0u64,
+        dir_count: 0u64,
+        file_count: 0u64,
+        symlink_count: 0u64,
+        encrypted_count: 0u64,
+        total_bytes: 0u64,
+        packed_bytes: 0u64,
+        skipped_mac_meta: 0u64,
+        rejected_paths: 0u64,
+        checksum_fnv32: 0u32,
+        reserved: 0u32
+    }
+}
+
+priv fn zero_raw_tool_info() -> RawToolInfo {
+    RawToolInfo {
+        tool_id: 0,
+        found: 0,
+        name: [0u8; 32],
+        path: [0u8; 512],
+        version: [0u8; 128]
+    }
+}

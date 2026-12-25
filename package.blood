@@ -1,0 +1,40 @@
+Package {
+    name: "bld"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    src: "src"
+    unloaded: ["src/gui.blood"]
+    entry: "bld.cli.main"
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock]
+    test_caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "bld_diag_*",
+            "bld_err_name",
+            "bld_shim_abi_version",
+            "bld_exec_argv",
+            "bld_secret_tmpfile_*",
+            "bld_tool_*",
+            "bld_path_is_safe_extract",
+            "bld_symlink_target_is_safe",
+            "bld_is_mac_metadata_path",
+            "bld_split_file",
+            "bld_rejoin_files",
+            "bld_file_lstat_identity",
+            "bld_trash_if_unchanged",
+            "bld_libarchive_version",
+            "bld_archive_*",
+            "bld_stream_*",
+            "bld_ffi_*"
+        ]
+        common: Link {
+            include_dirs: ["native"]
+        }
+        macos: Link {
+            c_sources: ["native/shim_archive.c", "native/shim_platform.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-O2"]
+            libs: ["archive", "compression"]
+        }
+    }
+}

@@ -1,0 +1,1660 @@
+/// Pure Blood core domain engine for `bld` (`caps: []`, zero unsafe, zero FFI).
+///
+/// Mirrors the verified macOS 27.3 capability matrix in `docs/toolchain-report.md` and
+/// safety invariants in `docs/design-spec.md`:
+/// - Format registry & capability matrix (17 core + 4 optional/compound formats)
+/// - 6-stop compression slider mapping per format
+/// - Fail-closed job validation (`validate_job`)
+/// - Extension-based archive format detection (incl. compound & split volumes)
+/// - Fail-closed extraction path sanitizer (`validate_extract_path`)
+/// - Human-readable byte size parser & formatter
+/// - Trash safety state machine (`decide_trash`)
+/// - Password-free JSON / NDJSON escaping & event formatting for CLI `--json`
+namespace bld.core
+
+// ============================================================================
+// Exit code constants (matching docs/design-spec.md §8.4)
+// ============================================================================
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_GENERAL_ERROR: i32 = 1
+pub const EXIT_USAGE_ERROR: i32 = 2
+pub const EXIT_IO_ERROR: i32 = 3
+pub const EXIT_MISSING_TOOL: i32 = 4
+pub const EXIT_UNSUPPORTED_OPTION: i32 = 5
+pub const EXIT_VERIFY_FAILED: i32 = 6
+pub const EXIT_CRYPTO_ERROR: i32 = 7
+pub const EXIT_UNSAFE_PATH: i32 = 8
+pub const EXIT_TRASH_FAILED: i32 = 9
+pub const EXIT_PARTIAL_BATCH: i32 = 10
+pub const EXIT_CANCELLED: i32 = 130
+
+/// Minimum allowed split volume size (64 KB).
+pub const MIN_SPLIT_BYTES: u64 = 65_536
+
+/// Maximum safe archive entry path length (POSIX PATH_MAX - 1).
+pub const MAX_EXTRACT_PATH_LEN: u64 = 4_095
+
+/// Minimum password length required by `/usr/bin/aea` profile 5 (`scrypt`).
+pub const AEA_MIN_PASSWORD_LEN: u64 = 17
+
+/// NDJSON event schema version.
+pub const NDJSON_SCHEMA: u64 = 1
+
+// ============================================================================
+// Format Registry & Capability Matrix
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum FormatId {
+    Zip
+    Tar
+    TarGz
+    TarBz2
+    TarXz
+    TarZst
+    Gz
+    Bz2
+    Xz
+    Lz4
+    Br
+    Lzfse
+    Aar
+    Aea
+    Dmg
+    Lzip
+    Xar
+    Iso
+    SevenZ
+    Zstd
+    Rar
+}
+
+@derive(Copy, Eq, Show)
+pub enum EncryptionMode {
+    None
+    Aes256Zip
+    AeaScrypt
+    Aes2567z
+}
+
+pub fn EncryptionMode.as_str(m: EncryptionMode) -> str {
+    match m {
+        .None => "none"
+        .Aes256Zip => "aes256_zip"
+        .AeaScrypt => "aea_scrypt"
+        .Aes2567z => "aes256_7z"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SplitMode {
+    None
+    Native
+    ByteSplit
+}
+
+pub fn SplitMode.as_str(m: SplitMode) -> str {
+    match m {
+        .None => "none"
+        .Native => "native"
+        .ByteSplit => "byte_split"
+    }
+}
+
+pub struct FormatSpec {
+    id: FormatId
+    name: str
+    extension: str
+    mime: str
+    uti: str
+    can_read: bool
+    can_write: bool
+    can_browse_fast: bool
+    encryption_mode: EncryptionMode
+    min_password_len: u64
+    split_mode: SplitMode
+    multi_file: bool
+    supports_mac_meta_exclude: bool
+    required_tool: str
+    brew_hint: str
+    shortcut_hint: str
+    is_deferred: bool
+    is_compound_tar: bool
+}
+
+/// Returns the capability specification for a single format.
+///
+/// Reflects measured macOS 27.3 capabilities from `docs/toolchain-report.md`:
+/// - `zip`: native WinZip AE-2 AES-256 via system `libarchive 3.7.4` (no `7zz` needed).
+/// - `7z`: encrypted `.7z` MUST require `7zz` (system `libarchive` silently ignores passphrase).
+/// - `aea`: `/usr/bin/aea` profile 5 (`scrypt`) rejects passwords <= 16 chars (`min_password_len: 17`).
+/// - `zstd` / `tar.zst`: requires detected `zstd` binary (system `libarchive` returns `rc=-20`).
+/// - `rar`: extract-only; optional `unrar` binary.
+/// - `lz4` / `br` / `lzfse`: raw stream R/W via macOS SDK `libcompression`.
+/// - `lzip` / `xar` / `iso`: built into system `libarchive 3.7.4`.
+pub fn format_spec(id: FormatId) -> FormatSpec {
+    match id {
+        .Zip => FormatSpec {
+            id: .Zip, name: "zip", extension: ".zip",
+            mime: "application/zip", uti: "public.zip-archive",
+            can_read: true, can_write: true, can_browse_fast: true,
+            encryption_mode: .Aes256Zip, min_password_len: 1,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧Z",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Tar => FormatSpec {
+            id: .Tar, name: "tar", extension: ".tar",
+            mime: "application/x-tar", uti: "public.tar-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧T",
+            is_deferred: false, is_compound_tar: false
+        }
+        .TarGz => FormatSpec {
+            id: .TarGz, name: "tar.gz", extension: ".tar.gz",
+            mime: "application/gzip", uti: "org.gnu.gnu-zip-tar-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧G",
+            is_deferred: false, is_compound_tar: true
+        }
+        .TarBz2 => FormatSpec {
+            id: .TarBz2, name: "tar.bz2", extension: ".tar.bz2",
+            mime: "application/x-bzip2", uti: "org.bzip.bzip2-tar-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧B",
+            is_deferred: false, is_compound_tar: true
+        }
+        .TarXz => FormatSpec {
+            id: .TarXz, name: "tar.xz", extension: ".tar.xz",
+            mime: "application/x-xz", uti: "org.tukaani.tar-xz-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧X",
+            is_deferred: false, is_compound_tar: true
+        }
+        .TarZst => FormatSpec {
+            id: .TarZst, name: "tar.zst", extension: ".tar.zst",
+            mime: "application/zstd", uti: "com.github.facebook.zstd-tar-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "zstd", brew_hint: "brew install zstd", shortcut_hint: "⌃⇧S",
+            is_deferred: false, is_compound_tar: true
+        }
+        .Gz => FormatSpec {
+            id: .Gz, name: "gz", extension: ".gz",
+            mime: "application/gzip", uti: "org.gnu.gnu-zip-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧G",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Bz2 => FormatSpec {
+            id: .Bz2, name: "bz2", extension: ".bz2",
+            mime: "application/x-bzip2", uti: "public.bzip2-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧B",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Xz => FormatSpec {
+            id: .Xz, name: "xz", extension: ".xz",
+            mime: "application/x-xz", uti: "org.tukaani.xz-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧X",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Lz4 => FormatSpec {
+            id: .Lz4, name: "lz4", extension: ".lz4",
+            mime: "application/x-lz4", uti: "org.lz4.lz4-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "brew install lz4", shortcut_hint: "⌃⇧4",
+            is_deferred: true, is_compound_tar: false
+        }
+        .Br => FormatSpec {
+            id: .Br, name: "br", extension: ".br",
+            mime: "application/x-brotli", uti: "org.brotli.brotli-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "brew install brotli", shortcut_hint: "⌃⇧R",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Lzfse => FormatSpec {
+            id: .Lzfse, name: "lzfse", extension: ".lzfse",
+            mime: "application/x-lzfse", uti: "com.apple.lzfse-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Aar => FormatSpec {
+            id: .Aar, name: "aar", extension: ".aar",
+            mime: "application/x-apple-archive", uti: "com.apple.archive",
+            can_read: true, can_write: true, can_browse_fast: true,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .None, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧A",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Aea => FormatSpec {
+            id: .Aea, name: "aea", extension: ".aea",
+            mime: "application/x-apple-encrypted-archive", uti: "com.apple.encrypted-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .AeaScrypt, min_password_len: AEA_MIN_PASSWORD_LEN,
+            split_mode: .None, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧E",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Dmg => FormatSpec {
+            id: .Dmg, name: "dmg", extension: ".dmg",
+            mime: "application/x-apple-diskimage", uti: "com.apple.disk-image-udif",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .None, multi_file: true, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧D",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Lzip => FormatSpec {
+            id: .Lzip, name: "lzip", extension: ".lz",
+            mime: "application/x-lzip", uti: "org.nongnu.lzip-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "brew install lzip", shortcut_hint: "⌃⇧L",
+            is_deferred: true, is_compound_tar: false
+        }
+        .Xar => FormatSpec {
+            id: .Xar, name: "xar", extension: ".xar",
+            mime: "application/x-xar", uti: "com.apple.xar-archive",
+            can_read: true, can_write: true, can_browse_fast: true,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .None, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "", brew_hint: "", shortcut_hint: "",
+            is_deferred: true, is_compound_tar: false
+        }
+        .Iso => FormatSpec {
+            id: .Iso, name: "iso", extension: ".iso",
+            mime: "application/x-iso9660-image", uti: "public.iso-image",
+            can_read: true, can_write: true, can_browse_fast: true,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .None, multi_file: true, supports_mac_meta_exclude: false,
+            required_tool: "", brew_hint: "", shortcut_hint: "⌃⇧I",
+            is_deferred: true, is_compound_tar: false
+        }
+        .SevenZ => FormatSpec {
+            id: .SevenZ, name: "7z", extension: ".7z",
+            mime: "application/x-7z-compressed", uti: "org.7-zip.7-zip-archive",
+            can_read: true, can_write: true, can_browse_fast: true,
+            encryption_mode: .Aes2567z, min_password_len: 1,
+            split_mode: .ByteSplit, multi_file: true, supports_mac_meta_exclude: true,
+            required_tool: "7zz", brew_hint: "brew install sevenzip", shortcut_hint: "⌃⇧7",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Zstd => FormatSpec {
+            id: .Zstd, name: "zstd", extension: ".zst",
+            mime: "application/zstd", uti: "com.github.facebook.zstd-archive",
+            can_read: true, can_write: true, can_browse_fast: false,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .ByteSplit, multi_file: false, supports_mac_meta_exclude: false,
+            required_tool: "zstd", brew_hint: "brew install zstd", shortcut_hint: "⌃⇧S",
+            is_deferred: false, is_compound_tar: false
+        }
+        .Rar => FormatSpec {
+            id: .Rar, name: "rar", extension: ".rar",
+            mime: "application/vnd.rar", uti: "com.rarlab.rar-archive",
+            can_read: true, can_write: false, can_browse_fast: true,
+            encryption_mode: .None, min_password_len: 0,
+            split_mode: .None, multi_file: true, supports_mac_meta_exclude: false,
+            required_tool: "unrar", brew_hint: "brew install rar", shortcut_hint: "",
+            is_deferred: false, is_compound_tar: false
+        }
+    }
+}
+
+/// Returns all formats in deterministic UI/CLI order.
+pub fn all_format_ids() -> Vec<FormatId> {
+    let out: Vec<FormatId> = [
+        .Zip, .Tar, .TarGz, .TarBz2, .TarXz, .TarZst,
+        .Gz, .Bz2, .Xz, .Lz4, .Br, .Lzfse,
+        .Aar, .Aea, .Dmg, .Lzip, .Xar, .Iso,
+        .SevenZ, .Zstd, .Rar
+    ]
+    out
+}
+
+/// Returns all format specs in deterministic order.
+pub fn all_formats() -> Vec<FormatSpec> {
+    let ids = all_format_ids()
+    let out: Vec<FormatSpec> = Vec.with_capacity(ids.len())
+    for id in ids {
+        out.push(format_spec(id))
+    }
+    out
+}
+
+/// Looks up a format by canonical CLI name or common alias (case-insensitive).
+pub fn format_from_name(name: str) -> Option<FormatId> {
+    let lower = to_ascii_lower(name.trim())
+    let clean = if lower.starts_with(".") && lower.len() > 1 {
+        let s: str = ""
+        let v: view str = lower[1..lower.len()]
+        s.push(v)
+        s
+    } else {
+        lower
+    }
+    if clean == "zip" || clean == "zipx" { return .Some(.Zip) }
+    if clean == "tar" { return .Some(.Tar) }
+    if clean == "tar.gz" || clean == "tgz" { return .Some(.TarGz) }
+    if clean == "tar.bz2" || clean == "tbz2" || clean == "tbz" { return .Some(.TarBz2) }
+    if clean == "tar.xz" || clean == "txz" { return .Some(.TarXz) }
+    if clean == "tar.zst" || clean == "tzst" { return .Some(.TarZst) }
+    if clean == "gz" || clean == "gzip" { return .Some(.Gz) }
+    if clean == "bz2" || clean == "bzip2" { return .Some(.Bz2) }
+    if clean == "xz" { return .Some(.Xz) }
+    if clean == "lz4" { return .Some(.Lz4) }
+    if clean == "br" || clean == "brotli" { return .Some(.Br) }
+    if clean == "lzfse" { return .Some(.Lzfse) }
+    if clean == "aar" || clean == "apple-archive" { return .Some(.Aar) }
+    if clean == "aea" || clean == "apple-encrypted-archive" { return .Some(.Aea) }
+    if clean == "dmg" { return .Some(.Dmg) }
+    if clean == "lz" || clean == "lzip" { return .Some(.Lzip) }
+    if clean == "xar" { return .Some(.Xar) }
+    if clean == "iso" || clean == "iso9660" { return .Some(.Iso) }
+    if clean == "7z" || clean == "7zip" || clean == "sevenzip" { return .Some(.SevenZ) }
+    if clean == "zst" || clean == "zstd" { return .Some(.Zstd) }
+    if clean == "rar" { return .Some(.Rar) }
+    .None
+}
+
+/// Returns the compound tar wrapper format for a single-stream format, if defined.
+pub fn tar_wrapper_for(id: FormatId) -> Option<FormatId> {
+    match id {
+        .Gz => .Some(.TarGz)
+        .Bz2 => .Some(.TarBz2)
+        .Xz => .Some(.TarXz)
+        .Zstd => .Some(.TarZst)
+        _ => .None
+    }
+}
+
+/// Returns true if `required_tool` is empty or present in `available_tools`.
+pub fn is_tool_available(required_tool: str, available_tools: [str]) -> bool {
+    if required_tool.is_empty() { return true }
+    for t in available_tools {
+        if t == required_tool { return true }
+    }
+    false
+}
+
+/// Returns true if `spec` is usable given the detected optional tools.
+pub fn is_format_available(id: FormatId, available_tools: [str]) -> bool {
+    let spec = format_spec(id)
+    is_tool_available(spec.required_tool, available_tools)
+}
+
+// ============================================================================
+// Compression Level Slider Mapping (6 discrete stops: 0..5)
+// ============================================================================
+
+pub struct LevelMapping {
+    stop: u8
+    label: str
+    backend_level: i32
+    extreme: bool
+    algo_name: str
+    note: str
+}
+
+/// Human-readable label for a slider stop (0..5).
+pub fn compression_stop_label(stop: u8) -> str {
+    match stop {
+        0 => "Store"
+        1 => "Fastest"
+        2 => "Fast"
+        3 => "Normal"
+        4 => "Better"
+        _ => "Ultra"
+    }
+}
+
+/// Maps a 6-stop slider position (0=Store, 1=Fastest, 2=Fast, 3=Normal, 4=Better, 5=Ultra)
+/// to the exact backend numeric level / algorithm name for `id`.
+pub fn map_compression_level(id: FormatId, stop: u8) -> LevelMapping {
+    let s: u8 = if stop > 5 { 5 } else { stop }
+    let lbl = compression_stop_label(s)
+    match id {
+        .Zip | .Xar => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 3, 3 => 6, 4 => 7, _ => 9 }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "deflate", note: "" }
+        }
+        .Tar => LevelMapping {
+            stop: s, label: lbl, backend_level: 0, extreme: false, algo_name: "none",
+            note: "TAR does not compress; choose tar.gz, tar.xz, or tar.zst."
+        }
+        .Gz | .TarGz => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 3, 3 => 6, 4 => 7, _ => 9 }
+            let nt = if s == 0 { "Store writes level 0 (uncompressed stream)." } else { "" }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "gzip", note: nt }
+        }
+        .Bz2 | .TarBz2 => {
+            let lvl: i32 = match s { 0 => 1, 1 => 1, 2 => 3, 3 => 6, 4 => 8, _ => 9 }
+            let nt = if s == 0 { "BZIP2 minimum level is 1." } else { "" }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "bzip2", note: nt }
+        }
+        .Xz | .TarXz => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 3, 3 => 6, 4 => 8, _ => 9 }
+            let ext = s == 5
+            let nt = if ext { "Uses extreme preset (-9e)." } else { "" }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: ext, algo_name: "lzma2", note: nt }
+        }
+        .Lzip => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 3, 3 => 6, 4 => 8, _ => 9 }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "lzip", note: "" }
+        }
+        .SevenZ => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 3, 3 => 5, 4 => 7, _ => 9 }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "lzma2", note: "" }
+        }
+        .Zstd | .TarZst => {
+            let lvl: i32 = match s { 0 => 1, 1 => 3, 2 => 6, 3 => 12, 4 => 19, _ => 22 }
+            let ext = s == 5
+            let nt = if ext { "Uses --ultra (level 22)." } else { "" }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: ext, algo_name: "zstd", note: nt }
+        }
+        .Br => {
+            let lvl: i32 = match s { 0 => 0, 1 => 1, 2 => 4, 3 => 6, 4 => 9, _ => 11 }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "brotli", note: "" }
+        }
+        .Lz4 => {
+            let lvl: i32 = match s { 0 => 1, 1 => 1, 2 => 3, 3 => 6, 4 => 9, _ => 12 }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "lz4", note: "" }
+        }
+        .Lzfse => {
+            let lvl: i32 = if s == 0 { 0 } else { 1 }
+            let nt = if s == 0 { "LZFSE is a fixed algorithm; Store falls back to raw." } else { "LZFSE uses a fixed compression effort." }
+            LevelMapping { stop: s, label: lbl, backend_level: lvl, extreme: false, algo_name: "lzfse", note: nt }
+        }
+        .Aar | .Aea => {
+            let algo = match s {
+                0 => "raw"
+                1 => "lz4"
+                2 => "lzfse"
+                3 => "lzfse"
+                4 => "zlib"
+                _ => "lzma"
+            }
+            LevelMapping { stop: s, label: lbl, backend_level: s.to_i32(), extreme: s == 5, algo_name: algo, note: "" }
+        }
+        .Dmg => {
+            let algo = match s {
+                0 => "UDRO"
+                1 => "ULFO"
+                2 => "UDZO"
+                3 => "UDZO"
+                4 => "UDZO"
+                _ => "ULMO"
+            }
+            LevelMapping { stop: s, label: lbl, backend_level: s.to_i32(), extreme: s == 5, algo_name: algo, note: "" }
+        }
+        .Iso | .Rar => LevelMapping {
+            stop: s, label: lbl, backend_level: 0, extreme: false, algo_name: "none", note: ""
+        }
+    }
+}
+
+// ============================================================================
+// Archive Format Detection by Extension
+// ============================================================================
+
+/// Detects archive format from a filename or full path (case-insensitive).
+/// Handles compound tar extensions (`.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`,
+/// `.txz`, `.tar.zst`, `.tzst`), split volumes (`.zip.001`, `.7z.001`, `.tar.*.001`,
+/// `.part1.rar`, `.z01`), and inspects only the basename so directories like `foo.zip/a.txt`
+/// are never misclassified.
+pub fn detect_format_by_extension(path: str) -> Option<FormatId> {
+    let base = path_basename(path)
+    if base.is_empty() { return .None }
+    let lower = to_ascii_lower(base)
+
+    // Multi-part split volumes (longest suffixes first)
+    if lower.ends_with(".tar.gz.001") || lower.ends_with(".tgz.001") { return .Some(.TarGz) }
+    if lower.ends_with(".tar.bz2.001") || lower.ends_with(".tbz2.001") || lower.ends_with(".tbz.001") { return .Some(.TarBz2) }
+    if lower.ends_with(".tar.xz.001") || lower.ends_with(".txz.001") { return .Some(.TarXz) }
+    if lower.ends_with(".tar.zst.001") || lower.ends_with(".tzst.001") { return .Some(.TarZst) }
+    if lower.ends_with(".zip.001") || lower.ends_with(".z01") { return .Some(.Zip) }
+    if lower.ends_with(".7z.001") { return .Some(.SevenZ) }
+    if is_rar_part_filename(lower) { return .Some(.Rar) }
+
+    // Compound tar extensions
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") { return .Some(.TarGz) }
+    if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz") { return .Some(.TarBz2) }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") { return .Some(.TarXz) }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") { return .Some(.TarZst) }
+
+    // Single extensions
+    if lower.ends_with(".zip") || lower.ends_with(".zipx") { return .Some(.Zip) }
+    if lower.ends_with(".tar") { return .Some(.Tar) }
+    if lower.ends_with(".gz") || lower.ends_with(".gzip") { return .Some(.Gz) }
+    if lower.ends_with(".bz2") || lower.ends_with(".bzip2") { return .Some(.Bz2) }
+    if lower.ends_with(".xz") { return .Some(.Xz) }
+    if lower.ends_with(".lz4") { return .Some(.Lz4) }
+    if lower.ends_with(".br") || lower.ends_with(".brotli") { return .Some(.Br) }
+    if lower.ends_with(".lzfse") { return .Some(.Lzfse) }
+    if lower.ends_with(".aar") { return .Some(.Aar) }
+    if lower.ends_with(".aea") { return .Some(.Aea) }
+    if lower.ends_with(".dmg") { return .Some(.Dmg) }
+    if lower.ends_with(".lz") || lower.ends_with(".lzip") { return .Some(.Lzip) }
+    if lower.ends_with(".xar") { return .Some(.Xar) }
+    if lower.ends_with(".iso") { return .Some(.Iso) }
+    if lower.ends_with(".7z") { return .Some(.SevenZ) }
+    if lower.ends_with(".zst") || lower.ends_with(".zstd") { return .Some(.Zstd) }
+    if lower.ends_with(".rar") { return .Some(.Rar) }
+    .None
+}
+
+/// Returns true if `lower` matches `*.part<digits>.rar` (with at least 1 digit).
+priv fn is_rar_part_filename(lower: str) -> bool {
+    if !lower.ends_with(".rar") { return false }
+    let stem_end: u64 = lower.len() - 4
+    // Walk backwards over ASCII digits
+    let digit_end: u64 = stem_end
+    let pos: u64 = loop (p: u64 = stem_end) {
+        if p == 0 { break p }
+        let b = lower.byte(p - 1)
+        if b >= '0' && b <= '9' {
+            continue(p - 1)
+        }
+        break p
+    }
+    // Must have at least one digit and be preceded by ".part"
+    if pos == digit_end || pos < 5 { return false }
+    let prefix_start = pos - 5
+    let prefix: view str = lower[prefix_start..pos]
+    prefix == ".part"
+}
+
+// ============================================================================
+// Safe Extraction Path Validator (Zip Slip / Traversal Defense)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ExtractPathError {
+    Empty
+    TooLong
+    NulByte
+    ControlChar
+    Absolute
+    Backslash
+    DrivePrefix
+    ParentEscape
+    EmptyAfterNormalize
+    InvalidRoot
+    EscapesRoot
+}
+
+pub fn ExtractPathError.message(e: ExtractPathError) -> str {
+    match e {
+        .Empty => "Archive entry path is empty"
+        .TooLong => "Archive entry path exceeds maximum length"
+        .NulByte => "Archive entry path contains a NUL byte"
+        .ControlChar => "Archive entry path contains a control character"
+        .Absolute => "Archive entry path must not be absolute"
+        .Backslash => "Archive entry path must not contain backslashes"
+        .DrivePrefix => "Archive entry path must not contain a Windows drive prefix"
+        .ParentEscape => "Archive entry path contains a '..' traversal segment"
+        .EmptyAfterNormalize => "Archive entry path resolves to empty or current directory"
+        .InvalidRoot => "Extraction root directory is invalid"
+        .EscapesRoot => "Archive entry path escapes extraction root directory"
+    }
+}
+
+/// Validates an archive entry path against `root_dir` (fail-closed) and returns the
+/// normalized absolute/joined destination path inside `root_dir`.
+///
+/// Rejects: empty paths, paths > 4095 bytes, NUL bytes, ASCII control chars (< 0x20 or 0x7F),
+/// leading `/`, any backslash `\`, Windows drive prefixes (`C:...`), any `..` segment,
+/// empty/`.``-only results, invalid root dirs, and any escape outside `root_dir`.
+pub fn validate_extract_path(entry_path: str, root_dir: str) -> Result<str, ExtractPathError> {
+    if root_dir.is_empty() { return .Err(.InvalidRoot) }
+    if has_nul_byte(root_dir) || has_control_char(root_dir) { return .Err(.InvalidRoot) }
+
+    if entry_path.is_empty() { return .Err(.Empty) }
+    if entry_path.len() > MAX_EXTRACT_PATH_LEN { return .Err(.TooLong) }
+    if has_nul_byte(entry_path) { return .Err(.NulByte) }
+    if has_control_char(entry_path) { return .Err(.ControlChar) }
+    if has_backslash(entry_path) { return .Err(.Backslash) }
+    if entry_path.byte(0) == '/' { return .Err(.Absolute) }
+    if is_drive_prefix_str(entry_path) { return .Err(.DrivePrefix) }
+
+    // Validate and normalize every '/'-separated segment.
+    let kept: Vec<str> = []
+    let n = entry_path.len()
+    let scan_res: Result<(), ExtractPathError> = loop (start: u64 = 0) {
+        if start >= n { break .Ok(()) }
+        let seg_end = find_byte_from(entry_path, start, n, '/')
+        if seg_end > start {
+            let seg: view str = entry_path[start..seg_end]
+            if seg == ".." {
+                break .Err(.ParentEscape)
+            }
+            if seg != "." {
+                if is_drive_prefix_view(seg) {
+                    break .Err(.DrivePrefix)
+                }
+                let owned: str = ""
+                let v: view str = entry_path[start..seg_end]
+                owned.push(v)
+                kept.push(move owned)
+            }
+        }
+        if seg_end >= n { break .Ok(()) }
+        continue(seg_end + 1)
+    }
+    match scan_res {
+        .Err(e) => { return .Err(e) }
+        .Ok(_) => ()
+    }
+
+    if kept.is_empty() { return .Err(.EmptyAfterNormalize) }
+
+    // Normalize root_dir by stripping trailing slashes (preserving bare "/").
+    let root_norm = strip_trailing_slashes(root_dir)
+    let rel = join_segments(kept)
+    let full: str = ""
+    if root_norm == "/" {
+        full.push("/")
+        full.push(rel)
+    } else {
+        full.push(root_norm)
+        full.push("/")
+        full.push(rel)
+    }
+
+    // Double-check prefix boundary so result strictly lives inside root_norm.
+    if root_norm == "/" {
+        if !full.starts_with("/") || full.len() < 2 {
+            return .Err(.EscapesRoot)
+        }
+    } else {
+        let prefix: str = root_norm.clone()
+        prefix.push("/")
+        if !full.starts_with(prefix) || full.len() <= prefix.len() {
+            return .Err(.EscapesRoot)
+        }
+    }
+    if full.len() > MAX_EXTRACT_PATH_LEN { return .Err(.TooLong) }
+    .Ok(full)
+}
+
+/// Convenience boolean wrapper for `validate_extract_path`.
+pub fn is_safe_extract_path(entry_path: str, root_dir: str) -> bool {
+    match validate_extract_path(entry_path, root_dir) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Returns true if an archive entry path represents macOS metadata that should be excluded
+/// when `exclude_mac_meta` is enabled (`._*`, `.DS_Store`, `__MACOSX/...`, `.Spotlight-V100`,
+/// `.Trashes`, `.fseventsd`).
+pub fn is_mac_metadata_path(entry_path: str) -> bool {
+    let n = entry_path.len()
+    if n == 0 { return false }
+    loop (start: u64 = 0) {
+        if start >= n { break false }
+        let seg_end = find_byte_from(entry_path, start, n, '/')
+        if seg_end > start {
+            let seg: view str = entry_path[start..seg_end]
+            if seg == "__MACOSX" || seg == ".DS_Store" || seg == ".Spotlight-V100"
+                || seg == ".Trashes" || seg == ".fseventsd" || seg.starts_with("._") {
+                break true
+            }
+        }
+        if seg_end >= n { break false }
+        continue(seg_end + 1)
+    }
+}
+
+// ============================================================================
+// Human-Readable Byte Size Parser & Formatter
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SizeParseError {
+    Empty
+    Negative
+    InvalidNumber
+    InvalidUnit
+    Overflow
+}
+
+pub fn SizeParseError.message(e: SizeParseError) -> str {
+    match e {
+        .Empty => "Size value is empty"
+        .Negative => "Size value must not be negative"
+        .InvalidNumber => "Size value has an invalid number"
+        .InvalidUnit => "Size value has an unrecognized unit (use B, KB, KiB, MB, MiB, GB, GiB, TB, TiB)"
+        .Overflow => "Size value overflows 64-bit integer range"
+    }
+}
+
+/// Parses human-readable byte sizes such as `"5 MB"`, `"500KB"`, `"1.5G"`, `"1.5 GiB"`, `"1024"`.
+/// Uses exact checked integer arithmetic for integer and fractional digits (zero float drift).
+pub fn parse_byte_size(input: str) -> Result<u64, SizeParseError> {
+    let s = input.trim()
+    if s.is_empty() { return .Err(.Empty) }
+    if s.byte(0) == '-' { return .Err(.Negative) }
+    if s.byte(0) == '+' { return .Err(.InvalidNumber) }
+
+    let n = s.len()
+    // Read integer digits
+    let int_res: (u64, u64, bool, bool) = loop (i: u64 = 0, val: u64 = 0, saw_digit: bool = false) {
+        if i >= n { break (i, val, saw_digit, false) }
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            let d: u64 = (b - '0').to_u64()
+            let max_before: u64 = (u64.MAX - d) / 10u64
+            if val > max_before { break (i, 0, saw_digit, true) }
+            continue(i + 1, val * 10u64 + d, true)
+        }
+        break (i, val, saw_digit, false)
+    }
+    if int_res.3 { return .Err(.Overflow) }
+    let mut_i: u64 = int_res.0
+    let int_part: u64 = int_res.1
+    let saw_int: bool = int_res.2
+
+    // Optional fractional digits
+    let frac_res: (u64, u64, u64, bool, bool) = if mut_i < n && s.byte(mut_i) == '.' {
+        loop (i: u64 = mut_i + 1, num: u64 = 0, scale: u64 = 1, saw: bool = false) {
+            if i >= n { break (i, num, scale, saw, false) }
+            let b = s.byte(i)
+            if b >= '0' && b <= '9' {
+                // Keep up to 9 fractional digits for exact scaling up to TiB without overflow
+                if scale < 1_000_000_000u64 {
+                    let d: u64 = (b - '0').to_u64()
+                    continue(i + 1, num * 10u64 + d, scale * 10u64, true)
+                }
+                continue(i + 1, num, scale, true)
+            }
+            break (i, num, scale, saw, false)
+        }
+    } else {
+        (mut_i, 0u64, 1u64, false, false)
+    }
+    if !saw_int && !frac_res.3 { return .Err(.InvalidNumber) }
+
+    // Skip whitespace before unit
+    let unit_start: u64 = loop (i: u64 = frac_res.0) {
+        if i >= n { break i }
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' { continue(i + 1) }
+        break i
+    }
+    let unit_raw: str = ""
+    let unit_v: view str = s[unit_start..n]
+    unit_raw.push(unit_v)
+    let unit = to_ascii_lower(unit_raw.trim())
+    let mult_opt = unit_multiplier(unit)
+    let .Some(mult) = mult_opt else { return .Err(.InvalidUnit) }
+
+    // Compute int_part * mult safely
+    if mult > 0 && int_part > u64.MAX / mult { return .Err(.Overflow) }
+    let base_bytes: u64 = int_part * mult
+
+    // Compute fractional contribution: (frac_num * mult + scale/2) / scale using safe division
+    let frac_num: u64 = frac_res.1
+    let frac_scale: u64 = frac_res.2
+    let frac_bytes: u64 = if frac_num == 0 || frac_scale <= 1 {
+        0u64
+    } else {
+        // Reduce common factors of 2 and 5? Safe 64-bit approach: split q/r of mult by frac_scale
+        // or multiply when it fits; fallback splits mult = q * scale + r.
+        if mult <= u64.MAX / frac_num {
+            let prod = frac_num * mult
+            let half = frac_scale / 2u64
+            if prod <= u64.MAX - half {
+                (prod + half) / frac_scale
+            } else {
+                prod / frac_scale
+            }
+        } else {
+            let q = mult / frac_scale
+            let r = mult % frac_scale
+            frac_num * q + (frac_num * r) / frac_scale
+        }
+    }
+
+    if base_bytes > u64.MAX - frac_bytes { return .Err(.Overflow) }
+    .Ok(base_bytes + frac_bytes)
+}
+
+priv fn unit_multiplier(unit: str) -> Option<u64> {
+    if unit == "" || unit == "b" || unit == "byte" || unit == "bytes" { return .Some(1u64) }
+    if unit == "k" || unit == "kb" { return .Some(1_000u64) }
+    if unit == "kib" { return .Some(1_024u64) }
+    if unit == "m" || unit == "mb" { return .Some(1_000_000u64) }
+    if unit == "mib" { return .Some(1_048_576u64) }
+    if unit == "g" || unit == "gb" { return .Some(1_000_000_000u64) }
+    if unit == "gib" { return .Some(1_073_741_824u64) }
+    if unit == "t" || unit == "tb" { return .Some(1_000_000_000_000u64) }
+    if unit == "tib" { return .Some(1_099_511_627_776u64) }
+    .None
+}
+
+/// Formats a byte count into a human-readable SI string (e.g. `"512 B"`, `"12.4 MB"`, `"2 GB"`).
+/// Uses 1 decimal place for scaled units and omits trailing `.0`.
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1_000u64 {
+        let out: str = ""
+        std.text.push_u64(mut out, bytes)
+        out.push(" B")
+        return out
+    }
+    let kb: u64 = 1_000u64
+    let mb: u64 = 1_000_000u64
+    let gb: u64 = 1_000_000_000u64
+    let tb: u64 = 1_000_000_000_000u64
+    let pb: u64 = 1_000_000_000_000_000u64
+
+    if bytes < mb {
+        let tenths = rounded_tenths(bytes, kb)
+        if tenths >= 10_000u64 { return format_tenths(rounded_tenths(bytes, mb), "MB") }
+        return format_tenths(tenths, "KB")
+    }
+    if bytes < gb {
+        let tenths = rounded_tenths(bytes, mb)
+        if tenths >= 10_000u64 { return format_tenths(rounded_tenths(bytes, gb), "GB") }
+        return format_tenths(tenths, "MB")
+    }
+    if bytes < tb {
+        let tenths = rounded_tenths(bytes, gb)
+        if tenths >= 10_000u64 { return format_tenths(rounded_tenths(bytes, tb), "TB") }
+        return format_tenths(tenths, "GB")
+    }
+    if bytes < pb {
+        let tenths = rounded_tenths(bytes, tb)
+        if tenths >= 10_000u64 { return format_tenths(rounded_tenths(bytes, pb), "PB") }
+        return format_tenths(tenths, "TB")
+    }
+    format_tenths(rounded_tenths(bytes, pb), "PB")
+}
+
+priv fn rounded_tenths(bytes: u64, unit: u64) -> u64 {
+    let whole = bytes / unit
+    let rem = bytes % unit
+    let d10 = (rem * 10u64 + unit / 2u64) / unit
+    whole * 10u64 + d10
+}
+
+priv fn format_tenths(tenths: u64, suffix: str) -> str {
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    if frac != 0u64 {
+        out.push(".")
+        std.text.push_u64(mut out, frac)
+    }
+    out.push(" ")
+    out.push(suffix)
+    out
+}
+
+// ============================================================================
+// Strict Job Validation (Fail-Closed)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum JobOp {
+    Compress
+    Extract
+    List
+    Test
+}
+
+pub struct JobRequest {
+    op: JobOp
+    format: FormatId
+    input_count: u64
+    has_directory: bool = false
+    auto_wrap_tar: bool = false
+    level_stop: u8 = 3
+    encrypt: bool = false
+    password: str = ""
+    password_repeat: str = ""
+    split_spec: str = ""
+    exclude_mac_meta: bool = true
+    verify: bool = true
+    trash_after: bool = false
+}
+
+pub struct ValidatedJob {
+    op: JobOp
+    requested_format: FormatId
+    effective_format: FormatId
+    auto_wrapped_tar: bool
+    level: LevelMapping
+    split_bytes: u64
+    split_mode: SplitMode
+    encrypted: bool
+    encryption_mode: EncryptionMode
+    exclude_mac_meta: bool
+    verify: bool
+    trash_after: bool
+}
+
+@derive(Eq, Show)
+pub struct ValidationError {
+    code: str
+    message: str
+    hint: str
+    exit_code: i32
+}
+
+/// Validates a job request strictly (fail-closed) against the format capability matrix
+/// and detected optional external tools.
+///
+/// Guarantees:
+/// - Missing required tool (`7zz`, `zstd`, `unrar`) fails closed with exact `brew install` hint.
+/// - Encryption requested on a format with `EncryptionMode.None` fails closed.
+/// - Password mismatch fails closed.
+/// - Password shorter than `spec.min_password_len` fails closed (e.g. `17` for `aea`).
+/// - Multi-file / directory inputs on single-stream formats fail unless `auto_wrap_tar`
+///   is true and a compound tar wrapper exists (`gz`→`tar.gz`, `bz2`→`tar.bz2`, `xz`→`tar.xz`,
+///   `zstd`→`tar.zst`).
+/// - Invalid split size or split on unsupported format fails closed.
+pub fn validate_job(req: JobRequest, available_tools: [str]) -> Result<ValidatedJob, ValidationError> {
+    let base_spec = format_spec(req.format)
+
+    // Check operation support
+    match req.op {
+        .Compress => {
+            if !base_spec.can_write {
+                return .Err(ValidationError {
+                    code: "WRITE_NOT_SUPPORTED",
+                    message: "Format '${base_spec.name}' does not support archive creation.",
+                    hint: base_spec.brew_hint,
+                    exit_code: EXIT_UNSUPPORTED_OPTION
+                })
+            }
+            if req.input_count == 0 {
+                return .Err(ValidationError {
+                    code: "NO_INPUTS",
+                    message: "No input files or folders were provided.",
+                    hint: "",
+                    exit_code: EXIT_USAGE_ERROR
+                })
+            }
+        }
+        .Extract | .List | .Test => {
+            if !base_spec.can_read {
+                return .Err(ValidationError {
+                    code: "READ_NOT_SUPPORTED",
+                    message: "Format '${base_spec.name}' does not support reading.",
+                    hint: base_spec.brew_hint,
+                    exit_code: EXIT_UNSUPPORTED_OPTION
+                })
+            }
+        }
+    }
+
+    // Check multi-file / directory wrapping for single-stream formats on Compress
+    let eff_pair: (FormatId, bool) = if req.op == .Compress && !base_spec.multi_file && (req.input_count > 1 || req.has_directory) {
+        if req.auto_wrap_tar {
+            match tar_wrapper_for(req.format) {
+                .Some(wrapped) => (wrapped, true)
+                .None => {
+                    return .Err(ValidationError {
+                        code: "MULTI_FILE_NOT_SUPPORTED",
+                        message: "Single-stream format '${base_spec.name}' cannot store multiple files or directories.",
+                        hint: "Choose zip, tar.gz, tar.xz, or 7z.",
+                        exit_code: EXIT_UNSUPPORTED_OPTION
+                    })
+                }
+            }
+        } else {
+            return .Err(ValidationError {
+                code: "MULTI_FILE_NOT_SUPPORTED",
+                message: "Single-stream format '${base_spec.name}' cannot store multiple files or directories without wrapping in tar.",
+                hint: "Enable tar wrapping or choose zip / tar.gz / tar.xz.",
+                exit_code: EXIT_UNSUPPORTED_OPTION
+            })
+        }
+    } else {
+        (req.format, false)
+    }
+
+    let eff_id = eff_pair.0
+    let auto_wrapped = eff_pair.1
+    let spec = format_spec(eff_id)
+
+    // Check required external tool (fail closed with exact brew install hint)
+    if !is_tool_available(spec.required_tool, available_tools) {
+        let code = match eff_id {
+            .SevenZ => "SEVENZIP_MISSING"
+            .Zstd | .TarZst => "ZSTD_MISSING"
+            .Rar => "UNRAR_MISSING"
+            _ => "MISSING_TOOL"
+        }
+        return .Err(ValidationError {
+            code: code,
+            message: "Format '${spec.name}' requires '${spec.required_tool}', which is not installed.",
+            hint: spec.brew_hint,
+            exit_code: EXIT_MISSING_TOOL
+        })
+    }
+
+    // Validate compression level stop on Compress
+    if req.op == .Compress && req.level_stop > 5 {
+        return .Err(ValidationError {
+            code: "INVALID_LEVEL",
+            message: "Compression level stop must be between 0 (Store) and 5 (Ultra).",
+            hint: "",
+            exit_code: EXIT_USAGE_ERROR
+        })
+    }
+
+    // Fail-closed encryption checks on Compress
+    let want_encrypt = req.encrypt || !req.password.is_empty() || !req.password_repeat.is_empty()
+    if req.op == .Compress && want_encrypt {
+        if spec.encryption_mode == .None {
+            return .Err(ValidationError {
+                code: "ENCRYPTION_NOT_SUPPORTED",
+                message: "Format '${spec.name}' does not support genuine encryption.",
+                hint: "Use zip (AES-256), aea (scrypt/AES-256-GCM), or 7z (requires 7zz).",
+                exit_code: EXIT_CRYPTO_ERROR
+            })
+        }
+        if req.password != req.password_repeat {
+            return .Err(ValidationError {
+                code: "PASSWORD_MISMATCH",
+                message: "Passwords do not match.",
+                hint: "",
+                exit_code: EXIT_CRYPTO_ERROR
+            })
+        }
+        if req.password.len() < spec.min_password_len {
+            let msg = if eff_id == .Aea {
+                "AEA profile 5 (scrypt) requires a password of at least ${spec.min_password_len} characters (got ${req.password.len()})."
+            } else {
+                "Password must be at least ${spec.min_password_len} character(s) for '${spec.name}'."
+            }
+            return .Err(ValidationError {
+                code: "PASSWORD_TOO_SHORT",
+                message: msg,
+                hint: "",
+                exit_code: EXIT_CRYPTO_ERROR
+            })
+        }
+    }
+
+    // Split size validation on Compress
+    let split_trimmed = req.split_spec.trim()
+    let split_bytes: u64 = if req.op == .Compress && !split_trimmed.is_empty() {
+        if spec.split_mode == .None {
+            return .Err(ValidationError {
+                code: "SPLIT_NOT_SUPPORTED",
+                message: "Splitting is not supported for format '${spec.name}'.",
+                hint: "Use zip, 7z, or a tar/stream format for byte splitting.",
+                exit_code: EXIT_UNSUPPORTED_OPTION
+            })
+        }
+        match parse_byte_size(split_trimmed) {
+            .Err(se) => {
+                return .Err(ValidationError {
+                    code: "INVALID_SPLIT_SIZE",
+                    message: se.message(),
+                    hint: "Example: 5 MB, 500KB, 1.5 GiB",
+                    exit_code: EXIT_USAGE_ERROR
+                })
+            }
+            .Ok(b) => {
+                if b < MIN_SPLIT_BYTES {
+                    return .Err(ValidationError {
+                        code: "SPLIT_TOO_SMALL",
+                        message: "Split size must be at least 64 KB (65536 bytes).",
+                        hint: "",
+                        exit_code: EXIT_USAGE_ERROR
+                    })
+                }
+                b
+            }
+        }
+    } else {
+        0u64
+    }
+
+    let level = map_compression_level(eff_id, req.level_stop)
+    let eff_mac_meta = req.exclude_mac_meta && spec.supports_mac_meta_exclude
+    let eff_enc_mode = if want_encrypt && req.op == .Compress { spec.encryption_mode } else { EncryptionMode.None }
+    let eff_split_mode = if split_bytes > 0 { spec.split_mode } else { SplitMode.None }
+
+    .Ok(ValidatedJob {
+        op: req.op,
+        requested_format: req.format,
+        effective_format: eff_id,
+        auto_wrapped_tar: auto_wrapped,
+        level: level,
+        split_bytes: split_bytes,
+        split_mode: eff_split_mode,
+        encrypted: want_encrypt && req.op == .Compress,
+        encryption_mode: eff_enc_mode,
+        exclude_mac_meta: eff_mac_meta,
+        verify: req.verify,
+        trash_after: req.trash_after && req.op == .Compress
+    })
+}
+
+// ============================================================================
+// Trash Safety State Machine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum TrashHoldReason {
+    Cancelled
+    NonZeroExit
+    PartsNotClosed
+    VerificationFailed
+    VerificationPending
+    SourceIdentityChanged
+}
+
+pub fn TrashHoldReason.message(r: TrashHoldReason) -> str {
+    match r {
+        .Cancelled => "Operation was cancelled; originals kept untouched."
+        .NonZeroExit => "Archiving exited with an error; originals kept untouched."
+        .PartsNotClosed => "Not all output archive parts are closed and flushed; originals kept untouched."
+        .VerificationFailed => "Integrity verification failed; originals kept untouched."
+        .VerificationPending => "Integrity verification has not completed; originals kept untouched."
+        .SourceIdentityChanged => "Source file identity changed during archiving; originals kept untouched."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrashDecision {
+    CanTrash
+    KeepOriginals { reason: TrashHoldReason }
+}
+
+pub struct TrashInputs {
+    exit_code: i32
+    all_parts_closed: bool
+    verify_requested: bool
+    verify_passed: bool
+    cancelled: bool = false
+    source_identity_unchanged: bool = true
+}
+
+/// Pure Trash safety state machine.
+/// Returns `TrashDecision.CanTrash` ONLY when:
+///   `!cancelled && exit_code == 0 && all_parts_closed && (!verify_requested || verify_passed) && source_identity_unchanged`.
+pub fn decide_trash(s: TrashInputs) -> TrashDecision {
+    if s.cancelled { return .KeepOriginals { reason: .Cancelled } }
+    if s.exit_code != 0 { return .KeepOriginals { reason: .NonZeroExit } }
+    if !s.all_parts_closed { return .KeepOriginals { reason: .PartsNotClosed } }
+    if s.verify_requested && !s.verify_passed {
+        return .KeepOriginals { reason: .VerificationFailed }
+    }
+    if !s.source_identity_unchanged {
+        return .KeepOriginals { reason: .SourceIdentityChanged }
+    }
+    .CanTrash
+}
+
+/// Convenience boolean predicate for the core Trash safety invariant.
+pub fn can_trash_originals(
+    exit_code: i32,
+    all_parts_closed: bool,
+    verify_requested: bool,
+    verify_passed: bool
+) -> bool {
+    match decide_trash(TrashInputs {
+        exit_code: exit_code,
+        all_parts_closed: all_parts_closed,
+        verify_requested: verify_requested,
+        verify_passed: verify_passed
+    }) {
+        .CanTrash => true
+        .KeepOriginals { .. } => false
+    }
+}
+
+// ============================================================================
+// JSON / NDJSON Escaping & Event Formatters (ZERO password fields ever!)
+// ============================================================================
+
+/// Escapes `s` for safe embedding inside a JSON double-quoted string (without outer quotes).
+/// Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all control chars `< 0x20` as `\u00XX`.
+pub fn json_escape(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 8)
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+            continue(i + 1)
+        }
+        if b == '\\' {
+            out.push("\\\\")
+            continue(i + 1)
+        }
+        if b == 8u8 {
+            out.push("\\b")
+            continue(i + 1)
+        }
+        if b == 12u8 {
+            out.push("\\f")
+            continue(i + 1)
+        }
+        if b == '\n' {
+            out.push("\\n")
+            continue(i + 1)
+        }
+        if b == '\r' {
+            out.push("\\r")
+            continue(i + 1)
+        }
+        if b == '\t' {
+            out.push("\\t")
+            continue(i + 1)
+        }
+        if b < 0x20u8 {
+            out.push("\\u00")
+            out.push_byte(hex_digit_lower(b / 16u8))
+            out.push_byte(hex_digit_lower(b % 16u8))
+            continue(i + 1)
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+            continue(i + 1)
+        }
+        // Valid UTF-8 multibyte sequence: copy intact using decode_char
+        let dec = std.text.decode_char(s, i)
+        let end = i + dec.len
+        let end_clamped = if end <= n && dec.len > 0 { end } else { i + 1 }
+        let chunk: view str = s[i..end_clamped]
+        out.push(chunk)
+        continue(end_clamped)
+    }
+    out
+}
+
+/// Returns `s` escaped and wrapped in JSON double quotes.
+pub fn json_quote(s: str) -> str {
+    let out: str = "\""
+    out.push(json_escape(s))
+    out.push("\"")
+    out
+}
+
+/// Redacts sensitive password flag values in an argv slice before logging or JSON output.
+pub fn sanitize_argv_for_log(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(argv.len())
+    let n = argv.len()
+    loop (i: u64 = 0, redact_next: bool = false) {
+        if i >= n { break }
+        let tok = argv[i]
+        if redact_next {
+            out.push("[REDACTED]")
+            continue(i + 1, false)
+        }
+        let lower = to_ascii_lower(tok)
+        if lower == "--password" || lower == "-password" || lower == "--passphrase"
+            || lower == "-passphrase" || lower == "-password-value" || tok == "-P" {
+            out.push(tok.clone())
+            continue(i + 1, true)
+        }
+        if lower.starts_with("--password=") || lower.starts_with("--passphrase=")
+            || lower.starts_with("-password-value=") {
+            let eq = find_byte_from(tok, 0, tok.len(), '=')
+            let key: str = ""
+            let kv: view str = tok[0..eq]
+            key.push(kv)
+            key.push("=[REDACTED]")
+            out.push(move key)
+            continue(i + 1, false)
+        }
+        out.push(tok.clone())
+        continue(i + 1, false)
+    }
+    out
+}
+
+/// Formats an NDJSON `progress` event line (no trailing newline).
+pub fn ndjson_progress(bytes_done: u64, bytes_total: u64, rate_bps: u64, current: str) -> str {
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, NDJSON_SCHEMA)
+    out.push(",\"event\":\"progress\",\"bytes_done\":")
+    std.text.push_u64(mut out, bytes_done)
+    out.push(",\"bytes_total\":")
+    std.text.push_u64(mut out, bytes_total)
+    out.push(",\"percent\":")
+    push_percent_1dp(mut out, bytes_done, bytes_total)
+    out.push(",\"rate_bps\":")
+    std.text.push_u64(mut out, rate_bps)
+    out.push(",\"current\":")
+    out.push(json_quote(current))
+    out.push("}")
+    out
+}
+
+/// Formats an NDJSON `entry` event line for `bld list --json`.
+pub fn ndjson_entry(
+    path: str,
+    is_dir: bool,
+    size: u64,
+    packed: u64,
+    encrypted: bool,
+    encryption: str,
+    mtime: str,
+    method: str,
+    unsafe_path: bool
+) -> str {
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, NDJSON_SCHEMA)
+    out.push(",\"event\":\"entry\",\"path\":")
+    out.push(json_quote(path))
+    out.push(",\"is_dir\":")
+    std.text.push_bool(mut out, is_dir)
+    out.push(",\"size\":")
+    std.text.push_u64(mut out, size)
+    out.push(",\"packed\":")
+    std.text.push_u64(mut out, packed)
+    out.push(",\"ratio\":")
+    push_savings_ratio_3dp(mut out, size, packed)
+    out.push(",\"encrypted\":")
+    std.text.push_bool(mut out, encrypted)
+    out.push(",\"encryption\":")
+    out.push(json_quote(encryption))
+    out.push(",\"mtime\":")
+    out.push(json_quote(mtime))
+    out.push(",\"method\":")
+    out.push(json_quote(method))
+    out.push(",\"unsafe_path\":")
+    std.text.push_bool(mut out, unsafe_path)
+    out.push("}")
+    out
+}
+
+/// Formats an NDJSON `result` event line (always password-free).
+pub fn ndjson_result(
+    ok: bool,
+    exit_code: i32,
+    output: str,
+    bytes_in: u64,
+    bytes_out: u64,
+    verified: bool,
+    trashed: bool,
+    elapsed_ms: u64,
+    warnings: u64
+) -> str {
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, NDJSON_SCHEMA)
+    out.push(",\"event\":\"result\",\"ok\":")
+    std.text.push_bool(mut out, ok)
+    out.push(",\"exit_code\":")
+    std.text.push_i64(mut out, exit_code.to_i64())
+    out.push(",\"output\":")
+    out.push(json_quote(output))
+    out.push(",\"bytes_in\":")
+    std.text.push_u64(mut out, bytes_in)
+    out.push(",\"bytes_out\":")
+    std.text.push_u64(mut out, bytes_out)
+    out.push(",\"ratio\":")
+    push_savings_ratio_3dp(mut out, bytes_in, bytes_out)
+    out.push(",\"verified\":")
+    std.text.push_bool(mut out, verified)
+    out.push(",\"trashed\":")
+    std.text.push_bool(mut out, trashed)
+    out.push(",\"elapsed_ms\":")
+    std.text.push_u64(mut out, elapsed_ms)
+    out.push(",\"warnings\":")
+    std.text.push_u64(mut out, warnings)
+    out.push("}")
+    out
+}
+
+/// Formats an NDJSON `error` event line.
+pub fn ndjson_error(code: str, message: str, hint: str, exit_code: i32) -> str {
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, NDJSON_SCHEMA)
+    out.push(",\"event\":\"error\",\"code\":")
+    out.push(json_quote(code))
+    out.push(",\"message\":")
+    out.push(json_quote(message))
+    out.push(",\"hint\":")
+    out.push(json_quote(hint))
+    out.push(",\"exit_code\":")
+    std.text.push_i64(mut out, exit_code.to_i64())
+    out.push("}")
+    out
+}
+
+/// Formats an NDJSON `formats` event listing the full capability matrix and live availability.
+pub fn ndjson_formats(available_tools: [str]) -> str {
+    let specs = all_formats()
+    let out: str = "{\"schema\":"
+    std.text.push_u64(mut out, NDJSON_SCHEMA)
+    out.push(",\"event\":\"formats\",\"formats\":[")
+    for idx in 0..specs.len() {
+        if idx > 0 { out.push(",") }
+        let sp = specs[idx]
+        let avail = is_tool_available(sp.required_tool, available_tools)
+        out.push("{\"name\":")
+        out.push(json_quote(sp.name))
+        out.push(",\"extension\":")
+        out.push(json_quote(sp.extension))
+        out.push(",\"mime\":")
+        out.push(json_quote(sp.mime))
+        out.push(",\"uti\":")
+        out.push(json_quote(sp.uti))
+        out.push(",\"available\":")
+        std.text.push_bool(mut out, avail)
+        out.push(",\"can_read\":")
+        std.text.push_bool(mut out, sp.can_read)
+        out.push(",\"can_write\":")
+        std.text.push_bool(mut out, sp.can_write)
+        out.push(",\"can_browse_fast\":")
+        std.text.push_bool(mut out, sp.can_browse_fast)
+        out.push(",\"encryption_mode\":")
+        out.push(json_quote(sp.encryption_mode.as_str()))
+        out.push(",\"min_password_len\":")
+        std.text.push_u64(mut out, sp.min_password_len)
+        out.push(",\"split_mode\":")
+        out.push(json_quote(sp.split_mode.as_str()))
+        out.push(",\"multi_file\":")
+        std.text.push_bool(mut out, sp.multi_file)
+        out.push(",\"supports_mac_meta_exclude\":")
+        std.text.push_bool(mut out, sp.supports_mac_meta_exclude)
+        out.push(",\"required_tool\":")
+        out.push(json_quote(sp.required_tool))
+        out.push(",\"brew_hint\":")
+        out.push(json_quote(sp.brew_hint))
+        out.push(",\"shortcut_hint\":")
+        out.push(json_quote(sp.shortcut_hint))
+        out.push(",\"deferred\":")
+        std.text.push_bool(mut out, sp.is_deferred)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+// ============================================================================
+// Private Pure Helpers
+// ============================================================================
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            continue(i + 1)
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+            continue(i + 1)
+        }
+        let dec = std.text.decode_char(s, i)
+        let end = i + dec.len
+        let end_clamped = if end <= n && dec.len > 0 { end } else { i + 1 }
+        let chunk: view str = s[i..end_clamped]
+        out.push(chunk)
+        continue(end_clamped)
+    }
+    out
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    // Trim trailing slashes first
+    let end: u64 = loop (e: u64 = n) {
+        if e == 0 { break 0u64 }
+        if path.byte(e - 1) == '/' { continue(e - 1) }
+        break e
+    }
+    if end == 0 { return "" }
+    let start: u64 = loop (i: u64 = end) {
+        if i == 0 { break 0u64 }
+        if path.byte(i - 1) == '/' { break i }
+        continue(i - 1)
+    }
+    let out: str = ""
+    for i in start..end {
+        let b = path.byte(i)
+        if b < 128u8 {
+            out.push_byte(b)
+        } else {
+            // Slice whole basename directly if non-ASCII exists
+            let v: view str = path[start..end]
+            let s: str = ""
+            s.push(v)
+            return s
+        }
+    }
+    out
+}
+
+priv fn find_byte_from(s: str, from: u64, to: u64, needle: u8) -> u64 {
+    std.bytes.find_byte(s, from, to, needle)
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    std.bytes.find_byte(s, 0, s.len(), 0u8) < s.len()
+}
+
+priv fn has_backslash(s: str) -> bool {
+    std.bytes.find_byte(s, 0, s.len(), '\\') < s.len()
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_drive_prefix_str(s: str) -> bool {
+    s.len() >= 2 && is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
+}
+
+priv fn is_drive_prefix_view(s: view str) -> bool {
+    s.len() >= 2 && is_ascii_alpha(s.byte(0)) && s.byte(1) == ':'
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let end: u64 = loop (e: u64 = n) {
+        if e <= 1 { break e }
+        if s.byte(e - 1) == '/' { continue(e - 1) }
+        break e
+    }
+    let out: str = ""
+    let v: view str = s[0..end]
+    out.push(v)
+    out
+}
+
+priv fn join_segments(segs: [str]) -> str {
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0 { out.push("/") }
+        out.push(segs[i])
+    }
+    out
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn push_percent_1dp(mut out: str, done: u64, total: u64) {
+    if total == 0u64 {
+        out.push("0.0")
+        return
+    }
+    let clamped = if done > total { total } else { done }
+    let tenths: u64 = if clamped <= u64.MAX / 1000u64 {
+        (clamped * 1000u64 + total / 2u64) / total
+    } else {
+        (clamped / (total / 1000u64))
+    }
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+}
+
+priv fn push_savings_ratio_3dp(mut out: str, raw: u64, packed: u64) {
+    if raw == 0u64 {
+        out.push("0.000")
+        return
+    }
+    let neg = packed > raw
+    let diff = if neg { packed - raw } else { raw - packed }
+    let milli: u64 = if diff <= u64.MAX / 1000u64 {
+        (diff * 1000u64 + raw / 2u64) / raw
+    } else {
+        diff / (raw / 1000u64)
+    }
+    if neg && milli > 0u64 { out.push("-") }
+    let whole = milli / 1000u64
+    let frac = milli % 1000u64
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 100u64 { out.push("0") }
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+}
