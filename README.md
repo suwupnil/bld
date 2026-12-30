@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/suwupnil/bld.svg)](https://bloodpkg.org/pkg/suwupnil/bld/)
+
 <div align="center">
 
 <h1>bld<span style="color:#d8152d">.</span></h1>
