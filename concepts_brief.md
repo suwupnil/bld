@@ -2,13 +2,13 @@
 
 * **Author:** Swapnil
 * **Date:** 2026-12-25
-* **Target:** macOS arm64 (host: macOS 27.3, Xcode installed)
+* **Target:** macOS arm64, Linux x86_64, Windows x86_64 (GUI is macOS-only; CLI is cross-platform)
 * **Local Repo State:** `/Users/swap/Developer/bld` contains only `.gitignore` (ignores `ss`) and `ss/keka.png` (Keka UI reference screenshot). `blood` CLI is not installed yet.
 * **Status:** Draft brainstorm (pre-spike; Blood FFI/binary sizes and macOS 27.3 `libarchive` capabilities are not yet measured locally).
 
 ## Overview
 
-`bld` proposes a macOS arm64 archiving and compression tool modeled on Keka (`ss/keka.png`) and WinRAR, written in pre-alpha `anomalyco/blood` (latest tagged release observed: `v0.0.22`) with minimal C/Objective-C shims. The plan splits into a shared core engine, a standalone CLI (`bld`), and a compact red-and-black Metal GPU GUI (`bld.app`, referencing `cyriltovena/leech`). Instead of bundling codecs, it links macOS shared-cache libraries (`libarchive`, `libcompression`, `libz`, `libbz2`, `liblzma`, `CommonCrypto`), shells out to system binaries (`/usr/bin/aa`, `/usr/bin/hdiutil`, `/usr/bin/ditto`), and optionally detects user-installed tools (`7zz`, `zstd`, `brotli`, `unrar`).
+`bld` proposes an archiving and compression tool modeled on Keka (`ss/keka.png`) and WinRAR, written in pre-alpha `anomalyco/blood` (latest tagged release observed: `v0.0.22`) with minimal C/Objective-C shims. The CLI targets macOS, Linux, and Windows; the GUI (`bld.app`) is macOS-only (AppKit + Metal, referencing `cyriltovena/leech`). Instead of bundling codecs, it links system `libarchive` / `libcompression` (macOS) or `libarchive` (Linux), shells out to platform tools (`/usr/bin/aa`, `/usr/bin/hdiutil`, `/usr/sbin/diskutil` on macOS; `gio`/`trash` on Linux), and optionally detects user-installed tools (`7zz`, `zstd`, `brotli`, `unrar`).
 
 `ss/keka.png` shows the target surface: compression slider (`Store`, `Fast`, `Normal`, and higher ticks hidden behind the menu), `Split` size input, `Password` / `Repeat`, `Use AES-256 encryption`, `Exclude Mac resource forks`, `Verify compression integrity`, `Delete file(s) after compression` (requested as move-to-Trash), `Archive items separately`, and 16 formats (`7Z`, `ZIP`, `TAR`, `ZSTD`, `GZIP`, `BZIP2`, `XZ`, `LZIP`, `LZ4`, `BROTLI`, `LRZIP`, `AAR`, `SNAPPY`, `WIM`, `DMG`, `ISO`) with `⌃⇧` shortcuts.
 
@@ -87,7 +87,7 @@
   * Writing custom compression codecs or custom ZIP AES-256 framing/crypto in Blood (`std.crypto` is unaudited).
   * Full 16-format parity on day one (`LZIP`, `LRZIP`, `SNAPPY`, `WIM`, `ISO` deferred until core formats pass review).
   * Pure-Metal reimplementation of text inputs, password fields, scrollbars, tables, or Accessibility APIs.
-  * Linux/Windows ports (macOS arm64 only).
+  * Linux/Windows GUI ports (CLI supports macOS, Linux, and Windows; GUI is macOS-only AppKit/Metal).
   * Self-contained offline codec bundling (that is Keka's tradeoff; `bld` accepts external tool dependency instead).
   * Reimplementing RAR creation (proprietary format) or bypassing `unrar` licensing.
 

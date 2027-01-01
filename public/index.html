@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>bld. — A stupidly fast macOS archiver written in Blood</title>
-  <meta name="description" content="A 317 KB CLI and 494 KB native AppKit/Metal macOS archiver written in Blood 0.0.22. Zero Homebrew runtime dylibs, native WinZip AES-256, 3.3× faster than Keka.">
+  <title>bld. — A stupidly fast archiver written in Blood</title>
+  <meta name="description" content="A tiny CLI archiver written in Blood 0.0.22 for macOS, Linux, and Windows. Native WinZip AES-256, zero bundled codecs, 3.3× faster than Keka.">
   <meta name="theme-color" content="#090708">
   <link rel="canonical" href="https://bldzip.web.app/">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="bld.">
   <meta property="og:url" content="https://bldzip.web.app/">
-  <meta property="og:title" content="bld. — A stupidly fast macOS archiver written in Blood">
-  <meta property="og:description" content="317 KB CLI · 494 KB GUI · 3.3× faster than Keka · 0 Homebrew dylibs. Native WinZip AES-256 and marbled Metal blood-tank treemap.">
+  <meta property="og:title" content="bld. — A stupidly fast archiver written in Blood">
+  <meta property="og:description" content="Tiny CLI for macOS, Linux, and Windows · Native WinZip AES-256 · 0 bundled codecs · 3.3× faster than Keka.">
   <meta property="og:image" content="https://bldzip.web.app/assets/og-preview.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="809">
-  <meta property="og:image:alt" content="bld macOS archiver marbled blood-tank treemap">
+  <meta property="og:image:alt" content="bld archiver marbled blood-tank treemap">
   <meta name="twitter:card" content="summary_large_image">
 
   <link rel="icon" type="image/png" href="assets/favicon-64.png">
@@ -63,8 +63,8 @@
     <div class="hero-inner">
       <img class="hero-icon-badge" src="assets/icon.png" alt="bld app icon" width="66" height="66">
       <h1 class="hero-wordmark">bld<span class="dot">.</span></h1>
-      <p class="hero-lead">A <span class="stamp">stupidly fast</span> macOS archiver written in Blood.</p>
-      <p class="hero-lead-sub">Links straight to Apple system libraries with <span class="stamp stamp-alt">zero Homebrew</span> dylibs, native WinZip AES-256, and a marbled Metal blood-tank treemap.</p>
+      <p class="hero-lead">A <span class="stamp">stupidly fast</span> archiver written in Blood.</p>
+      <p class="hero-lead-sub">Links straight to system libraries with <span class="stamp stamp-alt">zero bundled codecs</span>, native WinZip AES-256, and a marbled blood-tank treemap.</p>
 
       <div class="install-box" aria-label="Install bld">
         <div class="install-tabs" role="tablist" aria-label="Install method">
@@ -72,7 +72,7 @@
             <button type="button" class="install-tab" role="tab" aria-selected="true" data-install="brew">homebrew</button>
             <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="source">source</button>
           </div>
-          <span class="install-meta">macOS 15+ arm64 · Blood 0.0.22</span>
+          <span class="install-meta">macOS · Linux · Windows · Blood 0.0.22</span>
         </div>
         <button type="button" class="install-cmd" id="hero-copy-btn" data-command="brew install suwupnil/tap/bld" aria-label="Copy install command">
           <code id="hero-cmd-text"><span class="prompt">$</span>brew install suwupnil/tap/bld</code>
@@ -96,7 +96,7 @@
       <div class="metric-item"><span class="metric-val tnum">317 KB</span><span>CLI binary</span></div>
       <div class="metric-item"><span class="metric-val tnum">494 KB</span><span>GUI binary</span></div>
       <div class="metric-item"><span class="metric-val crimson tnum">3.3×</span><span>faster than Keka</span></div>
-      <div class="metric-item"><span class="metric-val tnum">0</span><span>Homebrew dylibs</span></div>
+      <div class="metric-item"><span class="metric-val tnum">0</span><span>bundled codecs</span></div>
     </div>
   </header>
 
@@ -246,8 +246,8 @@
     <!-- Format & Encryption Matrix -->
     <section id="formats" class="band reveal" aria-labelledby="formats-heading">
       <aside class="rail">
-        <h2 id="formats-heading">Every macOS format. Zero bloat.</h2>
-        <p>Built on Apple's shared-cache <code>libarchive 3.7.4</code>, SDK <code>libcompression</code>, and native system CLIs. Optional Homebrew codecs are detected at runtime.</p>
+        <h2 id="formats-heading">Every archive format. Zero bloat.</h2>
+        <p>Built on system <code>libarchive</code> and <code>libcompression</code> where available, with optional codec CLIs detected at runtime.</p>
         <p class="rail-note">Encrypted <code>.7z</code> creation intentionally fails closed rather than silently dropping your password.</p>
       </aside>
 
@@ -414,7 +414,7 @@
               <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5V3h4v1.5M4.5 4.5l.7 8.8h5.6l.7-8.8"/></svg>
               Trash only after verify
             </h3>
-            <p>Originals move to macOS Trash solely after exit code <code>0</code>, all split parts are closed, integrity verify passes, and <code>lstat</code> confirms device, inode, and mtime match.</p>
+            <p>Originals move to the system Trash solely after exit code <code>0</code>, all split parts are closed, integrity verify passes, and <code>lstat</code> confirms device, inode, and mtime match.</p>
           </div>
         </div>
 
@@ -429,7 +429,7 @@
     <div class="page-shell footer-inner">
       <div class="footer-brand">
         <span class="footer-wordmark">bld<span class="dot">.</span></span>
-        <p>MIT © 2026 Swapnil. Built on pre-alpha <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood 0.0.22</a> for macOS arm64.</p>
+        <p>MIT © 2026 Swapnil. Built on pre-alpha <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood 0.0.22</a> for macOS, Linux, and Windows.</p>
       </div>
 
       <div class="footer-cols">

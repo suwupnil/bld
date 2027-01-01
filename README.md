@@ -59,9 +59,15 @@ ln -s "$(brew --prefix bld)/bld.app" /Applications/bld.app
 
 *(Ad-hoc signed arm64 binary — if macOS Gatekeeper prompts on first GUI launch, run `xattr -dr com.apple.quarantine "$(brew --prefix bld)/bld.app"`.)*
 
+### Linux & Windows
+
+Prebuilt CLI binaries for Linux x86_64 and Windows x86_64 are attached to each [GitHub Release](https://github.com/suwupnil/bld/releases/latest). On Linux, install `libarchive` (`apt install libarchive-dev` on Debian/Ubuntu); the CLI delegates optional codecs (`zstd`, `brotli`, `lz4`, `7zz`, `unrar`) to system binaries when present.
+
+> **Windows note:** archive operations are currently stubbed (`BLD_ERR_UNSUPPORTED`) pending a native Win32 backend. The CLI compiles and runs, but compress/extract return unsupported.
+
 ### Build from Source
 
-Requires macOS 15+ arm64, Xcode Command Line Tools (`xcode-select --install`), and Blood `0.0.22`:
+Requires Blood `0.0.22` and a C toolchain (Clang 16+):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/tools/install/install.sh | sh -s -- --version 0.0.22
@@ -69,13 +75,15 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/suwupnil/bld.git
 cd bld
-./build.sh
+./build.sh          # CLI + GUI (macOS)
+./build.sh --cli-only   # CLI only (Linux/Windows)
 ```
 
-Outputs stripped, ad-hoc signed `dist/bld` (CLI) and `dist/bld.app` (macOS app bundle with `Info.plist`, `AppIcon.icns`, and `bld_shaders.metal`).
+On **macOS**, outputs stripped, ad-hoc signed `dist/bld` (CLI) and `dist/bld.app` (macOS app bundle with `Info.plist`, `AppIcon.icns`, and `bld_shaders.metal`). On **Linux/Windows**, outputs `dist/bld` / `dist/bld.exe` (CLI only; GUI is macOS-only).
 
 ```sh
 cp dist/bld /usr/local/bin/bld       # or ~/.local/bin/bld
+# macOS only:
 cp -R dist/bld.app /Applications/bld.app
 ```
 
