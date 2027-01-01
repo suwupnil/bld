@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Pinned Blood toolchain version (matches package.blood `toolchain:`).
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  cli:
+    name: CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            artifact: bld-linux-x64
+            out: bld
+          - os: windows-latest
+            artifact: bld-windows-x64.exe
+            out: bld.exe
+          - os: macos-latest
+            artifact: bld-macos-arm64
+            out: bld
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_VERSION: ${{ env.BLOOD_VERSION }}
+        run: |
+          $url = "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1"
+          Invoke-WebRequest -Uri $url -OutFile install.ps1
+          pwsh -File install.ps1 -Version $env:BLOOD_VERSION
+          Add-Content $env:GITHUB_PATH "$env:LOCALAPPDATA\Programs\Blood\bin"
+
+      - name: Install libarchive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-dev
+
+      - name: Install libarchive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install libarchive -y
+
+      - name: Build CLI
+        shell: bash
+        run: ./build.sh --cli-only
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ./dist/bld.exe --version
+          else
+            ./dist/bld --version
+          fi
+
+      - name: Upload CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.out }}

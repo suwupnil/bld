@@ -4,7 +4,7 @@
 
 <h1>bld<span style="color:#d8152d">.</span></h1>
 
-<p><strong>A stupidly fast, minimal macOS archiver written in <a href="https://blood-lang.org">Blood</a>.</strong></p>
+<p><strong>A stupidly fast, minimal archiver written in <a href="https://blood-lang.org">Blood</a>.</strong></p>
 
 <p>
   <a href="https://bldzip.web.app"><strong>Website</strong></a> ·
@@ -18,6 +18,8 @@
 <p>
   <img alt="Blood 0.0.22" src="https://img.shields.io/badge/Blood-0.0.22-d8152d?style=flat-square&labelColor=0b0809">
   <img alt="macOS arm64" src="https://img.shields.io/badge/macOS-arm64-2a2123?style=flat-square&labelColor=0b0809">
+  <img alt="Linux x86_64" src="https://img.shields.io/badge/Linux-x86__64-2a2123?style=flat-square&labelColor=0b0809">
+  <img alt="Windows x86_64" src="https://img.shields.io/badge/Windows-x86__64-2a2123?style=flat-square&labelColor=0b0809">
   <img alt="CLI 317.4 KB" src="https://img.shields.io/badge/CLI-317.4%20KB-b81128?style=flat-square&labelColor=0b0809">
   <img alt="GUI 493.6 KB" src="https://img.shields.io/badge/GUI-493.6%20KB-b81128?style=flat-square&labelColor=0b0809">
   <img alt="License MIT" src="https://img.shields.io/badge/license-MIT-382c2e?style=flat-square&labelColor=0b0809">
@@ -37,7 +39,7 @@
 
 Inspired by **Keka**'s compact drop-to-compress ergonomics, **WinRAR**'s archive browser, and **Leech**'s obsidian/blood-red visual language.
 
-> **Status:** Built on pre-alpha `anomalyco/blood` **v0.0.22** for **macOS arm64** (host reference: macOS 27.3, Xcode Apple clang 21). `blood` has no stability guarantees before `1.0`, so the toolchain version is pinned explicitly.
+> **Status:** Built on pre-alpha `anomalyco/blood` **v0.0.22**. The **CLI** builds for **macOS arm64, Linux x86_64, and Windows x86_64** (Windows archive ops currently stubbed pending a native backend). The **GUI** (`bld.app`) is **macOS-only** (AppKit + Metal). Host reference: macOS 27.3, Xcode Apple clang 21. `blood` has no stability guarantees before `1.0`, so the toolchain version is pinned explicitly.
 
 ## Install
 

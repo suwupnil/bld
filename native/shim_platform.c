@@ -1,4 +1,5 @@
 #include "bld_shim.h"
+#include "bld_portable.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -204,8 +205,13 @@ int32_t bld_secret_tmpfile_create(const char *secret, char *path_out, size_t pat
         return BLD_ERR_INVALID_ARG;
     }
 
-    char tmpl[] = "/tmp/bld_pw_XXXXXX";
-    if (path_cap < sizeof(tmpl)) {
+    /* Use a per-OS temp directory (respects $TMPDIR on macOS/Linux). */
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = getenv("TEMP");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    char tmpl[PATH_MAX];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s/bld_pw_XXXXXX", tmpdir);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmpl) || path_cap < (size_t)tn + 1u) {
         return BLD_ERR_INVALID_ARG;
     }
 
@@ -234,7 +240,7 @@ int32_t bld_secret_tmpfile_create(const char *secret, char *path_out, size_t pat
         unlink(tmpl);
         return BLD_ERR_IO;
     }
-    memcpy(path_out, tmpl, sizeof(tmpl));
+    memcpy(path_out, tmpl, (size_t)tn + 1u);
     return BLD_OK;
 }
 
@@ -578,6 +584,7 @@ static const char *const k_tool_names[BLD_TOOL_COUNT] = {
     "7zz", "7z", "zstd", "brotli", "lz4", "xz", "unrar", "lzip"
 };
 
+#if defined(__APPLE__) || defined(__MACH__)
 static const char *const k_search_dirs[] = {
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -585,6 +592,18 @@ static const char *const k_search_dirs[] = {
     "/bin",
     NULL
 };
+#elif defined(_WIN32) || defined(_WIN64)
+static const char *const k_search_dirs[] = {
+    NULL
+};
+#else /* Linux and other POSIX */
+static const char *const k_search_dirs[] = {
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    NULL
+};
+#endif
 
 static int is_executable_file(const char *path) {
     struct stat st;
@@ -1111,8 +1130,13 @@ int32_t bld_file_lstat_identity(const char *path, bld_file_identity *out) {
     out->dev        = (uint64_t)st.st_dev;
     out->ino        = (uint64_t)st.st_ino;
     out->size       = (int64_t)st.st_size;
+#if defined(__APPLE__) || defined(__MACH__)
     out->mtime_sec  = (int64_t)st.st_mtimespec.tv_sec;
     out->mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    out->mtime_sec  = (int64_t)st.st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
     out->mode       = (uint32_t)st.st_mode;
     out->valid      = 1u;
     return BLD_OK;
@@ -1137,7 +1161,42 @@ int32_t bld_trash_if_unchanged(const char *path, const bld_file_identity *expect
         return BLD_ERR_IDENTITY_CHANGED;
     }
 
-    /* macOS /usr/bin/trash does not accept `--`; prefix relative `-foo` with `./` to avoid flag parsing and preserve symlinks. */
+    /* Resolve a platform trash helper. macOS ships /usr/bin/trash; Linux uses
+     * gio (GNOME) or trash-cli when installed. */
+    const char *trash_bin = NULL;
+    static const char *const mac_trash[] = { "/usr/bin/trash", NULL };
+#if defined(__APPLE__) || defined(__MACH__)
+    for (int i = 0; mac_trash[i]; i++) {
+        if (access(mac_trash[i], X_OK) == 0) { trash_bin = mac_trash[i]; break; }
+    }
+#elif defined(_WIN32) || defined(_WIN64)
+    trash_bin = NULL; /* no shell trash on Windows; caller should delete() instead */
+#else /* Linux and other POSIX */
+    {
+        const char *names[] = { "gio", "trash", "trash-put", NULL };
+        const char *env_path = getenv("PATH");
+        for (int i = 0; names[i] && !trash_bin; i++) {
+            const char *p = env_path;
+            while (p && *p) {
+                const char *colon = strchr(p, ':');
+                size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+                char cand[BLD_TOOL_PATH_MAX];
+                if (dlen > 0 && dlen < sizeof(cand) - 64u) {
+                    snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, names[i]);
+                    if (access(cand, X_OK) == 0) { trash_bin = cand; break; }
+                }
+                if (!colon) break;
+                p = colon + 1;
+            }
+        }
+    }
+#endif
+    if (!trash_bin) {
+        bld_diag_set_error("trash", BLD_ERR_MISSING_TOOL, "no trash helper found (install gio/trash-cli)");
+        return BLD_ERR_MISSING_TOOL;
+    }
+
+    /* Prefix relative `-foo` with `./` to avoid flag parsing and preserve symlinks. */
     char safe_path[PATH_MAX];
     const char *trash_arg = path;
     if (path[0] == '-') {
@@ -1148,10 +1207,30 @@ int32_t bld_trash_if_unchanged(const char *path, const bld_file_identity *expect
         trash_arg = safe_path;
     }
 
-    const char *argv[3] = { "/usr/bin/trash", "-s", trash_arg };
+#if defined(__APPLE__) || defined(__MACH__)
+    const char *argv[3] = { trash_bin, "-s", trash_arg };
+    size_t argc = 3u;
+#else
+    /* gio trash / trash-put take the path directly (no -s flag). */
+    const char *argv[2] = { trash_bin, trash_arg };
+    if (strstr(trash_bin, "gio")) {
+        /* gio needs a subcommand */
+        const char *argv3[3] = { trash_bin, "trash", trash_arg };
+        char ebuf[512];
+        bld_exec_result eres;
+        rc = bld_exec_argv(argv3, 3u, NULL, 0, NULL, 0, NULL, ebuf, sizeof(ebuf), NULL, 15000u, NULL, NULL, &eres);
+        if (rc != BLD_OK) {
+            bld_diag_set_error("trash", rc, ebuf[0] ? ebuf : "trash command failed");
+            return rc;
+        }
+        secure_zero(&cur, sizeof(cur));
+        return BLD_OK;
+    }
+    size_t argc = 2u;
+#endif
     char ebuf[512];
     bld_exec_result eres;
-    rc = bld_exec_argv(argv, 3u, NULL, 0, NULL, 0, NULL, ebuf, sizeof(ebuf), NULL, 15000u, NULL, NULL, &eres);
+    rc = bld_exec_argv((const char *const *)argv, argc, NULL, 0, NULL, 0, NULL, ebuf, sizeof(ebuf), NULL, 15000u, NULL, NULL, &eres);
     if (rc != BLD_OK) {
         bld_diag_set_error("trash", rc, ebuf[0] ? ebuf : "trash command failed");
         return rc;

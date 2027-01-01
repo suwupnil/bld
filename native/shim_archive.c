@@ -1,6 +1,6 @@
 #include "bld_shim.h"
+#include "bld_portable.h"
 
-#include <compression.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +15,10 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#if BLD_HAVE_LIBCOMPRESSION
+#include <compression.h>
+#endif
 
 extern char **environ;
 
@@ -535,6 +539,7 @@ static int32_t write_tree_to_archive(write_ctx *ctx, const char *fs_path, const 
  * Raw Stream Engine (libarchive raw for gz/bz2/xz/lzip + libcompression for lz4/br/lzfse/lzma)
  * ========================================================================== */
 
+#if BLD_HAVE_LIBCOMPRESSION
 static int32_t libcompression_algo_for_fmt(int32_t fmt, compression_algorithm *algo_out) {
     switch (fmt) {
         case BLD_FMT_LZ4:   *algo_out = COMPRESSION_LZ4;    return BLD_OK;
@@ -675,6 +680,7 @@ static int32_t libcompression_stream_file(
     if (progress_cb) (void)progress_cb(progress_ctx, total, total, dst_path);
     return BLD_OK;
 }
+#endif /* BLD_HAVE_LIBCOMPRESSION */
 
 static int32_t libarchive_raw_compress_file(
     const char      *src_path,
@@ -1016,9 +1022,24 @@ int32_t bld_stream_compress(
         if (rc == BLD_OK && bytes_out && lstat(dst_path, &ost) == 0) *bytes_out = (uint64_t)ost.st_size;
         return rc;
     }
+#if BLD_HAVE_LIBCOMPRESSION
     compression_algorithm algo;
     if (libcompression_algo_for_fmt(format, &algo) == BLD_OK) {
         return libcompression_stream_file(src_path, dst_path, algo, 1, progress_cb, progress_ctx, bytes_out);
+    }
+#endif
+    /* Linux: delegate lz4/br/lzma to external CLIs when available. */
+    if (format == BLD_FMT_LZ4) {
+        int32_t rc = delegate_cli_stream(BLD_TOOL_LZ4, src_path, dst_path, 1, level);
+        struct stat ost;
+        if (rc == BLD_OK && bytes_out && lstat(dst_path, &ost) == 0) *bytes_out = (uint64_t)ost.st_size;
+        return rc;
+    }
+    if (format == BLD_FMT_BR) {
+        int32_t rc = delegate_cli_stream(BLD_TOOL_BROTLI, src_path, dst_path, 1, level);
+        struct stat ost;
+        if (rc == BLD_OK && bytes_out && lstat(dst_path, &ost) == 0) *bytes_out = (uint64_t)ost.st_size;
+        return rc;
     }
     return BLD_ERR_UNSUPPORTED;
 }
@@ -1056,9 +1077,24 @@ int32_t bld_stream_decompress(
             return rc;
         }
     }
+#if BLD_HAVE_LIBCOMPRESSION
     compression_algorithm algo;
     if (libcompression_algo_for_fmt(format, &algo) == BLD_OK) {
         return libcompression_stream_file(src_path, dst_path, algo, 0, progress_cb, progress_ctx, bytes_out);
+    }
+#endif
+    /* Linux: delegate lz4/br/lzma to external CLIs when available. */
+    if (format == BLD_FMT_LZ4) {
+        int32_t rc = delegate_cli_stream(BLD_TOOL_LZ4, src_path, dst_path, 0, 0);
+        struct stat ost;
+        if (rc == BLD_OK && bytes_out && lstat(dst_path, &ost) == 0) *bytes_out = (uint64_t)ost.st_size;
+        return rc;
+    }
+    if (format == BLD_FMT_BR) {
+        int32_t rc = delegate_cli_stream(BLD_TOOL_BROTLI, src_path, dst_path, 0, 0);
+        struct stat ost;
+        if (rc == BLD_OK && bytes_out && lstat(dst_path, &ost) == 0) *bytes_out = (uint64_t)ost.st_size;
+        return rc;
     }
     return BLD_ERR_UNSUPPORTED;
 }
@@ -1067,6 +1103,33 @@ int32_t bld_stream_decompress(
  * Delegated Archive Backends: aa / aea / diskutil-dmg / 7zz / unrar / tar.zst
  * ========================================================================== */
 
+#if !BLD_HAVE_MAC_BACKENDS
+/* Linux/Windows stubs: macOS-only archive containers are unsupported. */
+static int32_t create_aar_via_cli(
+    const char *archive_path, const char *const *input_paths,
+    size_t input_count, const bld_create_opts *opts)
+{
+    (void)archive_path; (void)input_paths; (void)input_count; (void)opts;
+    bld_diag_set_error("aar", BLD_ERR_UNSUPPORTED, "AppleArchive (.aar/.aea) is macOS-only");
+    return BLD_ERR_UNSUPPORTED;
+}
+static int32_t create_aea_via_cli(
+    const char *archive_path, const char *const *input_paths,
+    size_t input_count, const bld_create_opts *opts)
+{
+    (void)archive_path; (void)input_paths; (void)input_count; (void)opts;
+    bld_diag_set_error("aea", BLD_ERR_UNSUPPORTED, "AppleEncryptedArchive (.aea) is macOS-only");
+    return BLD_ERR_UNSUPPORTED;
+}
+static int32_t create_dmg_via_cli(
+    const char *archive_path, const char *const *input_paths,
+    size_t input_count, const bld_create_opts *opts)
+{
+    (void)archive_path; (void)input_paths; (void)input_count; (void)opts;
+    bld_diag_set_error("dmg", BLD_ERR_UNSUPPORTED, "DMG creation is macOS-only");
+    return BLD_ERR_UNSUPPORTED;
+}
+#else
 static int32_t create_aar_via_cli(
     const char            *archive_path,
     const char            *const *input_paths,
@@ -1277,6 +1340,7 @@ static int32_t create_dmg_via_cli(
     }
     return rc;
 }
+#endif /* BLD_HAVE_MAC_BACKENDS */
 
 static int32_t create_7z_via_tool(
     const char            *tool_path,
@@ -2321,6 +2385,12 @@ int32_t bld_archive_list(
         return BLD_ERR_INVALID_ARG;
     }
     int32_t fmt = (format == BLD_FMT_AUTO) ? detect_format_by_path(archive_path) : format;
+#if !BLD_HAVE_MAC_BACKENDS
+    if (fmt == BLD_FMT_AAR || fmt == BLD_FMT_AEA || fmt == BLD_FMT_DMG) {
+        bld_diag_set_error("list", BLD_ERR_UNSUPPORTED, "Apple archive containers (.aar/.aea/.dmg) are macOS-only");
+        return BLD_ERR_UNSUPPORTED;
+    }
+#endif
     if (fmt == BLD_FMT_AAR) {
         return list_aar_streaming(archive_path, password, entry_cb, entry_ctx, stats_out);
     }
@@ -2424,6 +2494,12 @@ int32_t bld_archive_verify(
         return BLD_ERR_INVALID_ARG;
     }
     int32_t fmt = (format == BLD_FMT_AUTO) ? detect_format_by_path(archive_path) : format;
+#if !BLD_HAVE_MAC_BACKENDS
+    if (fmt == BLD_FMT_AAR || fmt == BLD_FMT_AEA || fmt == BLD_FMT_DMG) {
+        bld_diag_set_error("verify", BLD_ERR_UNSUPPORTED, "Apple archive containers (.aar/.aea/.dmg) are macOS-only");
+        return BLD_ERR_UNSUPPORTED;
+    }
+#endif
     if (fmt == BLD_FMT_AEA) {
         if (!password || !password[0]) {
             bld_diag_set_error("aea_verify", BLD_ERR_BAD_PASSWORD, "AEA archive requires password");
@@ -2620,6 +2696,12 @@ int32_t bld_archive_extract(
     }
 
     int32_t fmt = (opts->format == BLD_FMT_AUTO) ? detect_format_by_path(archive_path) : opts->format;
+#if !BLD_HAVE_MAC_BACKENDS
+    if (fmt == BLD_FMT_AAR || fmt == BLD_FMT_AEA || fmt == BLD_FMT_DMG) {
+        bld_diag_set_error("extract", BLD_ERR_UNSUPPORTED, "Apple archive containers (.aar/.aea/.dmg) are macOS-only");
+        return BLD_ERR_UNSUPPORTED;
+    }
+#endif
     struct stat ast;
     uint64_t total_archive_bytes = (lstat(archive_path, &ast) == 0 && ast.st_size > 0) ? (uint64_t)ast.st_size : 0;
 
